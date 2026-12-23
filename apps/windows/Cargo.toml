@@ -1,0 +1,21 @@
+[package]
+name = "plims-windows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+native-host = []
+
+[[bin]]
+name = "plims-windows"
+path = "src/main.rs"
+required-features = ["native-host"]
+
+[dependencies]
+plims-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

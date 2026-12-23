@@ -1,0 +1,4 @@
+/specs/fixtures/*.png binary
+/specs/fixtures/*.jpg binary
+/specs/fixtures/*.rgba binary
+/scripts/*.sh text eol=lf

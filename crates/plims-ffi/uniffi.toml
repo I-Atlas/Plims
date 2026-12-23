@@ -1,0 +1,4 @@
+[bindings.swift]
+module_name = "PlimsEngine"
+ffi_module_name = "PlimsEngineFFI"
+generate_immutable_records = true

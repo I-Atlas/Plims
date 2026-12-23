@@ -1,0 +1,29 @@
+schema: spec-driven
+
+context: |
+  Plims is a GPLv3 desktop app for local image and video processing. All workflows are free.
+  Read openspec/README.md, openspec/roadmap.md and the active change before editing.
+  Only validate-media-foundation (M0–M1) is active. Verify Finder, chooser and CLI parity.
+  Prioritize macOS 14+ on Apple Silicon only (Swift 6, SwiftUI, AppKit, UniFFI).
+  Keep Windows 11 x64 deferred to M11. No Windows task or check gates Mac development or release.
+  Use one portable Rust engine. Follow the roadmap from image processing (M2) through automation (M9).
+  Preserve sources and keep processing local. Introduce stdio MCP with explicit roots in M10.
+  Use English for project files, tests, documentation and default UI copy.
+  Keep synthetic media in specs/fixtures/ at the repository root, outside OpenSpec.
+
+rules:
+  proposal:
+    - Identify roadmap IDs, milestones, prerequisites, platforms, exclusions and impact.
+    - List new and modified capabilities by exact path and explain any versioned interface change.
+  specs:
+    - Give each behavior one owner and link to shared requirements.
+    - Include SHALL or MUST and concrete WHEN and THEN scenarios, including failure paths.
+    - Preserve the full heading and all applicable scenarios when modifying a requirement.
+  design:
+    - Explain alternatives, native boundaries, resource ownership, cancellation and recovery.
+    - Include reproducible native checks and distinguish proposed choices from measured results.
+  tasks:
+    - Group numbered checkboxes by dependency and include a command or observable result in each.
+    - Keep tasks.md to numbered groups and checkboxes for implementation, tests and native checks.
+    - Leave unverified work unchecked and later milestones in the roadmap.
+    - Summarize test results and blockers in chat. Keep run logs and evidence tables out of OpenSpec.
