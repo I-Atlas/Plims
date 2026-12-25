@@ -151,7 +151,7 @@ impl Image {
         Ok(self)
     }
 
-    fn rgba16(&self, offset: usize) -> [u64; 4] {
+    pub(super) fn rgba16(&self, offset: usize) -> [u64; 4] {
         let p = &self.pixels[offset..];
         let sample = |i: usize| {
             if self.depth == BitDepth::Sixteen {

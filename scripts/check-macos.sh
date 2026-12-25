@@ -53,6 +53,15 @@ for profile in debug release; do
         --language swift --out-dir "$generated" --no-format
     xcrun install_name_tool -id @rpath/libplims_ffi.dylib "$lib"
     codesign --force --sign - "$lib"
+    helper="$contents/MacOS/PlimsVideo"
+    xcrun swiftc -swift-version 6 -target "$ARCHS-apple-macosx$MACOSX_DEPLOYMENT_TARGET" \
+        "$optimization" -warnings-as-errors apps/macos/VideoHelper/*.swift -o "$helper"
+    codesign --force --sign - "$helper"
+    cp "$helper" "$generated/PlimsVideo"
+    xcrun swiftc -swift-version 6 -target "$ARCHS-apple-macosx$MACOSX_DEPLOYMENT_TARGET" \
+        "$optimization" -warnings-as-errors -D PLIMS_VIDEO_TESTS apps/macos/VideoHelper/*.swift \
+        apps/macos/Tests/VideoHelperTests.swift -o "$generated/VideoHelperTests"
+    "$generated/VideoHelperTests"
     host="$contents/MacOS/Plims"
     swift_args=(
         -swift-version 6 -target "$ARCHS-apple-macosx$MACOSX_DEPLOYMENT_TARGET"
@@ -73,7 +82,9 @@ for profile in debug release; do
         apps/macos/Tests/ProbeSessionTests.swift -o "$generated/BridgeTests"
     "$generated/BridgeTests" "$work/corners.png" "$work/corrupt.png"
     xcrun swiftc "${swift_args[@]}" -Xlinker "$contents/Frameworks" -warnings-as-errors \
-        "${desktop_sources[@]}" apps/macos/Tests/{Desktop,Preferences,Workflow}Tests.swift -o "$generated/DesktopTests"
+        "${desktop_sources[@]}" apps/macos/Tests/{Desktop,Preferences,Workflow,BatchModel,BatchRunner,Video,Fit,Compare}Tests.swift \
+        apps/macos/Tests/{ClipboardIO,FolderWatcher,InputAutomation}Tests.swift \
+        apps/macos/Tests/VideoFixtures.swift -o "$generated/DesktopTests"
     scripts/verify-macos.sh "$product"
     for probe in "$host" "$product/plims"; do
         args=("$probe")

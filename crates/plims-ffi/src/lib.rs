@@ -3,11 +3,16 @@
 uniffi::setup_scaffolding!();
 
 mod desktop;
+mod discovery;
 mod images;
+mod video;
 pub use desktop::{
-    DesktopEngine, DesktopItem, DesktopSubmission, desktop_output_preview, output_name_preview,
+    BatchExport, BatchPlanner, BatchPreview, DesktopEngine, DesktopItem, DesktopSubmission,
+    desktop_output_preview, output_name_preview,
 };
+pub use discovery::{BatchDiscovery, DiscoveredInput};
 pub use images::{DesktopCodec, DesktopExport, image_capabilities};
+pub use video::DesktopVideoResult;
 
 #[derive(uniffi::Record)]
 pub struct ProbeInfo {

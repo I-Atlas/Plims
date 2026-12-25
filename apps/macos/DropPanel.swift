@@ -51,7 +51,7 @@ enum PanelPlacement {
 final class DropReceiver: NSView {
     var onDrop: (([URL]) -> Void)?
     var onHover: ((Bool) -> Void)?
-    var onPreview: ((URL) -> Void)?
+    var onPreview: (([URL]) -> Void)?
     var isAllowed: () -> Bool = { true }
     private var accepted: Int?
 
@@ -71,7 +71,7 @@ final class DropReceiver: NSView {
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         let valid = accepts(sender)
         onHover?(valid)
-        if valid, let url = Self.files(on: sender.draggingPasteboard).first { onPreview?(url) }
+        if valid { onPreview?(Self.files(on: sender.draggingPasteboard)) }
         return valid ? .copy : []
     }
 
@@ -121,8 +121,9 @@ final class DropPanel: NSPanel {
     var chooseFolder: () -> Void = {}
     var showMenu: () -> Void = {}
     var showSettings: () -> Void = {}
+    var pasteImage: () -> Void = {}
     var presentingDialog = false
-    var busy: Bool { presentingDialog || model.dragging || model.editingItem != nil || model.previewURL != nil }
+    var busy: Bool { presentingDialog || model.editingVideo || model.dragging || model.editingItem != nil || model.previewURL != nil }
     private var preview: Task<Void, Never>?
     private var hideTask: Task<Void, Never>?
     private let previewer = DropPreviewer()
@@ -149,24 +150,39 @@ final class DropPanel: NSPanel {
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         contentView = receiver
         receiver.isAllowed = { [weak self] in
-            guard let self, !busy, model.settings.validation == nil else { return false }
+            guard let self, !busy else { return false }
             let prefs = model.preferences
             return !model.passive || prefs.revealMode != .optionOnly ||
                 NSEvent.modifierFlags.contains(prefs.revealModifier.flags)
         }
         receiver.onHover = { [weak self] active in self?.updateHover(active) }
-        receiver.onPreview = { [weak self] url in self?.previewName(url) }
+        receiver.onPreview = { [weak self] urls in
+            guard let self, let url = urls.first else { return }
+            if BatchRouting.hasBatchHint(urls, threshold: model.preferences.batchThreshold) {
+                preview?.cancel()
+                model.batchDrop = true
+            } else {
+                model.videoDrop = VideoOptions.matches(url.path)
+                previewName(url)
+            }
+        }
         receiver.onDrop = { [weak self] urls in
             guard let self else { return }
             let selection = model.settings.forDrop(strong: strongModifierHeld)
+            let video = model.videoSettings.forDrop(strong: strongModifierHeld)
             let silent = model.preferences.presentation == .silent
             if !silent { model.passive = false }
             Task {
                 if silent { hidePanel() }
-                await model.submit(urls, dropped: true, selection: selection)
+                await model.submit(urls, dropped: true, selection: selection, videoSelection: video)
                 if silent && model.notice != nil { reveal() }
             }
         }
+        model.onCompare = { [weak self] in
+            guard let self, !model.preferences.pinned else { return }
+            hidePanel()
+        }
+        model.onCompareExport = { [weak self] in self?.reveal(keyboard: true) }
         model.onLayoutChange = { [weak self] in self?.resizeForResults() }
         model.onSubmission = { [weak self] in self?.submitted() }
         model.onFinished = { [weak self] copied in self?.scheduleHide(copied: copied) }
@@ -184,18 +200,21 @@ final class DropPanel: NSPanel {
         if !active {
             preview?.cancel()
             model.dropPreview = nil
+            model.batchDrop = false
+            model.videoDrop = false
         }
     }
 
     private func previewName(_ url: URL) {
         preview?.cancel()
-        let settings = model.settings
+        let settings = model.videoDrop ? model.settings.forVideo(model.videoSettings) : model.settings
         guard settings.validation == nil, !settings.temporary else { return }
         preview = Task { [weak self, previewer] in
             try? await Task.sleep(for: .milliseconds(150))
             guard !Task.isCancelled else { return }
             let path = await previewer.name(for: url, options: settings)
-            guard !Task.isCancelled, let self, model.hovering, model.settings == settings else { return }
+            guard !Task.isCancelled, let self, model.hovering,
+                  (model.videoDrop ? model.settings.forVideo(model.videoSettings) : model.settings) == settings else { return }
             model.dropPreview = path.map { ($0 as NSString).lastPathComponent }
         }
     }
@@ -317,6 +336,7 @@ final class DropPanel: NSPanel {
         if key.count == 1, key.first?.isASCII == true { return key.lowercased() }
         switch keyCode {
         case kVK_ANSI_O: return "o"
+        case kVK_ANSI_V: return "v"
         case kVK_ANSI_W: return "w"
         case kVK_ANSI_Q: return "q"
         default: return nil
@@ -330,6 +350,7 @@ final class DropPanel: NSPanel {
         let flags = event.modifierFlags.intersection([.command, .shift, .control, .option])
         switch Self.command(key: key, keyCode: code, modifiers: flags) {
         case "o": choose()
+        case "v" where !(firstResponder is NSTextView) && !busy: pasteImage()
         case "w": hidePanel()
         case "q": NSApp.terminate(nil)
         case ",": showSettings()
@@ -362,6 +383,8 @@ final class DropPanel: NSPanel {
                 case (.command, kVK_ANSI_C): action = .copy
                 case (.command, kVK_ANSI_R): action = .reveal
                 case (.command, kVK_ANSI_E): action = .edit
+                case (.command, kVK_ANSI_F): action = .fit
+                case (.command, kVK_ANSI_K): action = .compare
                 case (.command, kVK_ANSI_Period): action = .cancel
                 case ([.command, .shift], kVK_ANSI_R): action = .retry
                 case ([.command, .shift], kVK_ANSI_S): action = .saveAs
@@ -386,6 +409,9 @@ final class DropPanel: NSPanel {
 private actor DropPreviewer {
     func name(for url: URL, options: ImageOptions) -> String? {
         guard !Task.isCancelled else { return nil }
+        if options.video != nil {
+            return BatchPlanner(memoryMib: 64).preview(source: url.path, export: options.batchExport).path
+        }
         return desktopOutputPreview(source: url.path, request: options.request, outputDirectory: options.directory?.path,
                                     nameTemplate: options.nameTemplate.isEmpty ? nil : options.nameTemplate)
     }

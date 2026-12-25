@@ -19,6 +19,7 @@ pub enum Format {
     Jpeg,
     Webp,
     Mp4,
+    Mov,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -29,6 +30,9 @@ pub enum Action {
     Optimize {},
     Export {
         options: ImageExport,
+    },
+    Video {
+        options: crate::video::VideoExport,
     },
     ResizeToFit {
         max_width: u32,
@@ -136,7 +140,7 @@ impl Plan {
             Operation::OptimizePng | Operation::ConvertPng => {
                 (Format::Png, source.width, source.height)
             }
-            Operation::Inspect => return None,
+            Operation::Inspect | Operation::Video(_) => return None,
         };
         let (width, height) = source.fitted_size(width, height);
         Some((format, width, height))
@@ -149,18 +153,26 @@ pub(crate) enum Operation {
     Inspect,
     OptimizePng,
     Export(ImageExport),
+    Video(crate::video::VideoExport),
     ConvertPng,
     Webp { max_width: u32, max_height: u32 },
 }
 
 impl Operation {
     fn compile(inputs: &[Format], mut steps: &[Action]) -> Result<Self, RecipeError> {
-        if inputs.iter().any(|f| !codec(*f).is_some_and(|c| c.read)) {
-            return Err(RecipeError::Unavailable);
-        }
         // Every source decode inspects the file and applies orientation once.
         while let [Action::Inspect {}, rest @ ..] = steps {
             steps = rest;
+        }
+        if let [Action::Video { options }] = steps {
+            if inputs != [Format::Mp4, Format::Mov] {
+                return Err(RecipeError::Incompatible);
+            }
+            options.validate()?;
+            return Ok(Self::Video(*options));
+        }
+        if inputs.iter().any(|f| !codec(*f).is_some_and(|c| c.read)) {
+            return Err(RecipeError::Unavailable);
         }
         match steps {
             [] => Ok(Self::Inspect),
@@ -183,7 +195,7 @@ impl Operation {
             [
                 ..,
                 Action::Convert {
-                    format: Format::Mp4,
+                    format: Format::Mp4 | Format::Mov,
                 },
             ] => Err(RecipeError::Incompatible),
             [.., Action::Convert { format }] if !codec(*format).is_some_and(|c| c.write) => {
@@ -263,6 +275,21 @@ impl Catalog {
                         .collect(),
                 ),
                 steps: vec![Action::Inspect {}, Action::Export { options }],
+            }],
+            bindings: vec![],
+        }
+    }
+
+    pub fn video_export(options: crate::video::VideoExport) -> Self {
+        Self {
+            schema: 1,
+            revision: 1,
+            presets: vec![Preset {
+                id: "video-export".into(),
+                name: "Video export".into(),
+                revision: 1,
+                input: Inputs::AnyOf(vec![Format::Mp4, Format::Mov]),
+                steps: vec![Action::Inspect {}, Action::Video { options }],
             }],
             bindings: vec![],
         }

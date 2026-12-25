@@ -84,7 +84,7 @@ final class DragMonitor {
         if extensions.contains("jpg") { extensions.insert("jpeg") }
         return urls.contains {
             $0.isFileURL && ["", "localhost"].contains($0.host ?? "") &&
-            !$0.hasDirectoryPath && extensions.contains($0.pathExtension.lowercased())
+            ($0.hasDirectoryPath || VideoOptions.matches($0.path) || extensions.contains($0.pathExtension.lowercased()))
         }
     }
 

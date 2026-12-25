@@ -1,5 +1,8 @@
 //! Still-image capability discovery and validated one-off exports.
 //! Read and write support are independent. Only linked adapters belong here.
+mod adaptive;
+pub(crate) use adaptive::Compression;
+
 use crate::catalog::{Format, RecipeError};
 use plims_media::{Encoding, ImageInfo};
 use serde::{Deserialize, Serialize};
@@ -137,6 +140,10 @@ pub struct ImageExport {
     pub quality: Option<u8>,
     pub background: Option<Background>,
     pub metadata: MetadataPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit: Option<crate::fit::SizeLimit>,
+    #[serde(default)]
+    pub adaptive: bool,
 }
 
 impl ImageExport {
@@ -152,7 +159,8 @@ impl ImageExport {
         {
             return Err(RecipeError::Unavailable);
         }
-        if !self.geometry.valid()
+        if self.fit.is_some_and(|limit| limit.bytes == 0)
+            || !self.geometry.valid()
             || (self.operation == ExportOperation::Resize) != (self.geometry != Geometry::Original)
         {
             return Err(RecipeError::InvalidExport);
@@ -202,7 +210,9 @@ impl ImageExport {
             Format::Webp => self
                 .quality
                 .map_or(Encoding::Webp, |quality| Encoding::WebpLossy { quality }),
-            Format::Mp4 => unreachable!("only validated image formats reach an encoder"),
+            Format::Mp4 | Format::Mov => {
+                unreachable!("only validated image formats reach an encoder")
+            }
         }
     }
 }
@@ -220,6 +230,8 @@ mod tests {
             quality: Some(60),
             background: None,
             metadata: MetadataPolicy::StripExif,
+            fit: None,
+            adaptive: false,
         };
         let inputs = &[Format::Png, Format::Jpeg, Format::Webp];
         assert_eq!(options.validate(inputs, IMAGE_CODECS), Ok(()));
@@ -253,6 +265,8 @@ mod tests {
             quality: Some(80),
             background: None,
             metadata: MetadataPolicy::StripExif,
+            fit: None,
+            adaptive: false,
         };
         let mut codecs = IMAGE_CODECS.to_vec();
         let png = codecs.iter_mut().find(|c| c.format == Format::Png).unwrap();

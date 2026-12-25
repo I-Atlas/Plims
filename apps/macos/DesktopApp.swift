@@ -9,8 +9,13 @@ final class PlimsMenu: NSObject {
     private let shortcutItem = NSMenuItem(title: "Shortcut", action: nil, keyEquivalent: "")
     private let show: () -> Void
     private let choose: () -> Void
+    var openBatch: () -> Void = {}
     var openSettings: () -> Void = {}
     var restore: () -> Void = {}
+    var paste: () -> Void = {}
+    var optimizeOnce: () -> Void = {}
+    var togglePause: () -> Void = {}
+    private let pauseItem = NSMenuItem(title: "Pause Automation", action: #selector(pause), keyEquivalent: "")
     private let restoreItem = NSMenuItem(title: "Restore Last Result", action: #selector(restoreLast),
                                          keyEquivalent: "z")
 
@@ -21,10 +26,16 @@ final class PlimsMenu: NSObject {
         super.init()
         menu.autoenablesItems = false
         menu.addItem(withTitle: "Show Plims", action: #selector(openPanel), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Choose Images…", action: #selector(chooseImages), keyEquivalent: "o").target = self
+        menu.addItem(withTitle: "Choose Files…", action: #selector(chooseImages), keyEquivalent: "o").target = self
+        menu.addItem(withTitle: "Open Batch…", action: #selector(batch), keyEquivalent: "b").target = self
         restoreItem.target = self
         restoreItem.isEnabled = false
         menu.addItem(restoreItem)
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Paste", action: #selector(pasteImage), keyEquivalent: "v").target = self
+        menu.addItem(withTitle: "Optimize Once", action: #selector(optimize), keyEquivalent: "").target = self
+        pauseItem.target = self
+        menu.addItem(pauseItem)
         menu.addItem(.separator())
         menu.addItem(withTitle: "Settings…", action: #selector(settings), keyEquivalent: ",").target = self
         shortcutItem.submenu = shortcut.menu
@@ -44,6 +55,14 @@ final class PlimsMenu: NSObject {
         restoreItem.isEnabled = canRestore
     }
 
+    func updateAutomation(paused: Bool) {
+        pauseItem.title = paused ? "Resume Automation" : "Pause Automation"
+    }
+
+    @objc private func pasteImage() { paste() }
+    @objc private func optimize() { optimizeOnce() }
+    @objc private func pause() { togglePause() }
+    @objc private func batch() { openBatch() }
     @objc private func settings() { openSettings() }
     @objc private func restoreLast() { restore() }
     @objc private func openPanel() { show() }
@@ -53,6 +72,8 @@ final class PlimsMenu: NSObject {
 @MainActor
 final class DesktopApp: NSObject, NSApplicationDelegate {
     private let model = DesktopModel()
+    private lazy var automation = InputAutomation(desktop: model)
+    private lazy var batch = BatchWindowController(desktop: model)
     private lazy var settings = SettingsController(preferences: model.preferences, shortcut: shortcut)
     private lazy var dragMonitor = DragMonitor(panel: panel, preferences: model.preferences)
     private var subscriptions: Set<AnyCancellable> = []
@@ -87,6 +108,7 @@ final class DesktopApp: NSObject, NSApplicationDelegate {
     private func installMenu() {
         let bar = NSMenu()
         let application = NSMenu()
+        application.addItem(withTitle: "Open Batch…", action: #selector(showBatch), keyEquivalent: "b").target = self
         application.addItem(withTitle: "Settings…", action: #selector(openPreferences), keyEquivalent: ",").target = self
         application.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         application.addItem(withTitle: "Quit Plims", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -99,6 +121,12 @@ final class DesktopApp: NSObject, NSApplicationDelegate {
         ] { edit.addItem(withTitle: title, action: action, keyEquivalent: key) }
         bar.addItem(withTitle: "Edit", action: nil, keyEquivalent: "").submenu = edit
         NSApp.mainMenu = bar
+    }
+
+    @objc private func showBatch() {
+        guard !panel.busy else { return }
+        if !model.preferences.pinned { panel.hidePanel() }
+        batch.show()
     }
 
     @objc private func openPreferences() { showSettings() }
@@ -122,6 +150,12 @@ final class DesktopApp: NSObject, NSApplicationDelegate {
         }
         panel.showSettings = { [weak self] in self?.showSettings() }
         commands.openSettings = panel.showSettings
+        commands.openBatch = { [weak self] in self?.showBatch() }
+        model.onBatch = { [weak self] urls, options, video in
+            guard let self, !stopping else { return }
+            if !model.preferences.pinned { panel.hidePanel() }
+            batch.show(urls, options: options, video: video)
+        }
         commands.restore = { [weak self] in
             self?.model.restoreLast()
             self?.panel.reveal(keyboard: true)
@@ -148,9 +182,43 @@ final class DesktopApp: NSObject, NSApplicationDelegate {
                   !panel.frame.contains(NSEvent.mouseLocation), !model.items.contains(where: \.pending) else { return }
             panel.hidePanel()
         }
+        configureAutomation()
         shortcut.start()
         dragMonitor.start()
         if prefs.showOnLaunch || prefs.pinned { panel.reveal() }
+    }
+
+    private func configureAutomation() {
+        commands.paste = { [weak self] in self?.automation.perform(.paste) }
+        commands.optimizeOnce = { [weak self] in self?.automation.perform(.optimizeOnce) }
+        panel.pasteImage = commands.paste
+        settings.paste = commands.paste
+        settings.optimizeOnce = commands.optimizeOnce
+        commands.togglePause = { [weak self] in self?.model.preferences.watchOptions.paused.toggle() }
+        model.preferences.$watchOptions.map(\.paused).removeDuplicates().sink { [weak self] paused in
+            self?.commands.updateAutomation(paused: paused)
+        }.store(in: &subscriptions)
+        automation.onClipboardNotice = { [weak self] message in
+            self?.settings.clipboardNotice = message
+        }
+        automation.onFolderNotice = { [weak self] message in
+            self?.settings.automationNotice = message
+        }
+        automation.onManualResult = { [weak self] in
+            guard let self, !stopping, !panel.busy else { return }
+            if model.notice == nil || !settings.isVisible { panel.reveal(keyboard: true) }
+        }
+        automation.folders.onStatus = { [weak self] pending, unavailable in
+            self?.settings.pendingFiles = pending
+            self?.settings.unavailableFolders = unavailable
+        }
+        model.onWatchedResult = { [weak self] in
+            guard let self, !stopping, !panel.busy, !panel.isVisible, !settings.isVisible,
+                  model.preferences.presentation != .silent else { return }
+            panel.reveal()
+        }
+        Task { await ClipboardIO.recover() }
+        automation.start()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -169,22 +237,19 @@ final class DesktopApp: NSObject, NSApplicationDelegate {
             return
         }
         let selection = model.settings
-        if !folder, let issue = selection.validation {
-            model.notice = issue
-            panel.reveal(keyboard: true)
-            return
-        }
+        let video = model.videoSettings
         let dialog = NSOpenPanel()
         chooser = dialog
-        dialog.title = folder ? "Output folder" : selection.title
-        dialog.prompt = folder ? "Select Folder" : (selection.action == .webReady ? "Convert to WebP" : selection.action.rawValue)
+        dialog.title = folder ? "Output folder" : "Choose images or videos"
+        dialog.prompt = folder ? "Select Folder" : "Process"
         let destination = selection.temporary ? "temporary storage" : selection.directory?.path ?? "the original folder"
+        let imageLimit = selection.action == .webReady ? "" : selection.fit.map { " · ≤ " + $0.label } ?? ""
         dialog.message = folder ? "Save separate copies in this folder."
-            : "\(selection.inputs) · \(selection.summary)\nSave to \(destination)"
+            : "Images · \(selection.title)\(imageLimit) · Save to \(destination)\nVideo · \(video.title) · \(video.summary)\nFolders, mixed selections or \(model.preferences.batchThreshold)+ files open in Batch."
         // Validate content in the engine, even when a file has the wrong extension.
-        if !folder { dialog.allowedContentTypes = [.data] }
+        if !folder { dialog.allowedContentTypes = [.data, .folder] }
         dialog.allowsMultipleSelection = !folder
-        dialog.canChooseDirectories = folder
+        dialog.canChooseDirectories = true
         dialog.canChooseFiles = !folder
         dialog.canCreateDirectories = folder
         dialog.resolvesAliases = false
@@ -207,7 +272,7 @@ final class DesktopApp: NSObject, NSApplicationDelegate {
                     let silent = model.preferences.presentation == .silent
                     if !silent { panel.reveal(keyboard: true) }
                     Task {
-                        await self.model.submit(urls, dropped: false, selection: selection)
+                        await self.model.submit(urls, dropped: false, selection: selection, videoSelection: video)
                         if silent && self.model.notice != nil { self.panel.reveal(keyboard: true) }
                     }
                 }
@@ -230,6 +295,7 @@ final class DesktopApp: NSObject, NSApplicationDelegate {
         if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
         statusItem = nil
         Task {
+            await automation.stop()
             await model.shutdown()
             sender.reply(toApplicationShouldTerminate: true)
         }

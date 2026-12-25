@@ -6,11 +6,11 @@ use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use plims_media::decode;
+use std::io::Seek;
 use thiserror::Error;
 
 use crate::catalog::{Catalog, Operation, Plan, RecipeError, Selection};
-use crate::images::{ExportOperation, Geometry, by_type};
+use crate::images::{ExportOperation, by_type};
 use crate::output::{Candidate, Destination, OutputError, SizeChange, Stage};
 use crate::{DecodeLimits, ImageInfo, MediaError};
 
@@ -84,6 +84,9 @@ pub struct Item {
     pub progress: Progress,
     pub attempts: u16,
     pub info: Option<ImageInfo>,
+    pub video: Option<crate::video::VideoResult>,
+    pub compression_reason: Option<&'static str>,
+    pub image_quality: Option<u8>,
     pub outcome: Option<Outcome>,
 }
 
@@ -133,7 +136,48 @@ pub enum SubmitError {
     Recipe(#[from] RecipeError),
 }
 
+/// An automatic job can spend time queued behind a large export. Reject a
+/// replaced or edited input so that only its next settled version is eligible.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, PartialEq)]
+struct InputVersion {
+    device: u64,
+    inode: u64,
+    bytes: u64,
+    modified: std::time::SystemTime,
+}
+
+#[cfg(target_os = "macos")]
+impl InputVersion {
+    fn open(path: &std::path::Path) -> Result<(Self, std::fs::File), MediaError> {
+        use rustix::fs::{Mode, OFlags, open};
+        use std::os::unix::fs::MetadataExt;
+        if !path.is_absolute() || !plims_media::local_path(path) {
+            return Err(MediaError::InvalidInput);
+        }
+        let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOFOLLOW_ANY;
+        let file =
+            std::fs::File::from(open(path, flags, Mode::empty()).map_err(|_| MediaError::Read)?);
+        let info = file.metadata().map_err(|_| MediaError::Read)?;
+        if !info.is_file() {
+            return Err(MediaError::InvalidInput);
+        }
+        Ok((
+            Self {
+                device: info.dev(),
+                inode: info.ino(),
+                bytes: info.len(),
+                modified: info.modified().map_err(|_| MediaError::Read)?,
+            },
+            file,
+        ))
+    }
+}
+
 struct State {
+    #[cfg(target_os = "macos")]
+    versions: Option<Vec<Result<InputVersion, MediaError>>>,
+    video: bool,
     report: Mutex<Report>,
     cancelled: AtomicBool,
     changed: Condvar,
@@ -198,7 +242,12 @@ impl Job {
     }
 
     fn run(&self, index: usize, queue: &Queue) -> Outcome {
-        let mut retries = queue.limits.retries;
+        let fit = matches!(self.0.report.lock().unwrap().plan.operation, Operation::Export(o) if o.fit.is_some());
+        let mut retries = if self.0.video || fit {
+            0
+        } else {
+            queue.limits.retries
+        };
         loop {
             self.0.report.lock().unwrap().items[index].attempts += 1;
             match self.attempt(index, queue) {
@@ -207,6 +256,25 @@ impl Job {
                 Ok(outcome) => return outcome,
             }
         }
+    }
+
+    fn automatic_input(
+        &self,
+        index: usize,
+        source: &std::path::Path,
+    ) -> Result<Option<std::fs::File>, MediaError> {
+        #[cfg(target_os = "macos")]
+        if let Some(versions) = &self.0.versions {
+            let expected = versions[index]?;
+            let (current, file) = InputVersion::open(source)?;
+            if current != expected {
+                return Err(MediaError::Read);
+            }
+            return Ok(Some(file));
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (index, source);
+        Ok(None)
     }
 
     fn attempt(&self, index: usize, queue: &Queue) -> Result<Outcome, OutputError> {
@@ -230,7 +298,29 @@ impl Job {
             )
         };
         self.phase(index, Phase::Inspecting);
-        let image = decode(&source, limits.decode, check)?;
+        check()?;
+        let automatic = self.automatic_input(index, &source)?;
+        if let Operation::Video(options) = operation {
+            return self.video(index, queue, source, destination, options);
+        }
+        let mut input = match automatic {
+            Some(file) => file,
+            None => plims_media::open_input(&source)?,
+        };
+        let original = input.metadata().map_err(|_| MediaError::Read)?;
+        let mut read_original = || {
+            input.rewind().map_err(|_| MediaError::Read)?;
+            let handle = input.try_clone().map_err(|_| MediaError::Read)?;
+            let image = plims_media::decode_file(handle, limits.decode, check)?;
+            let current = input.metadata().map_err(|_| MediaError::Read)?;
+            if current.len() != original.len()
+                || current.modified().ok() != original.modified().ok()
+            {
+                return Err(MediaError::Read);
+            }
+            Ok(image)
+        };
+        let image = read_original()?;
         let source_info = image.info;
         let format = by_type(source_info.media_type)
             .filter(|c| c.read)
@@ -253,18 +343,23 @@ impl Job {
         let mut total = source_info.height;
         let candidate = match operation {
             Operation::Export(options) => {
-                let (width, height) = options.geometry.bounds(source_info);
-                let image = match options.geometry {
-                    Geometry::Crop { width, height } => image.center_crop(width, height, check)?,
-                    _ => image,
-                };
-                let export = image.into_export(
-                    options.encoding(format),
-                    width,
-                    height,
+                let compression = options.adapted(&image, format);
+                let export = crate::fit::select(
+                    image,
+                    compression,
+                    format,
                     limits.decode,
                     check,
+                    read_original,
                 )?;
+                let mut report = self.0.report.lock().unwrap();
+                let item = &mut report.items[index];
+                item.image_quality = export.quality();
+                item.compression_reason = if item.image_quality.is_none() {
+                    compression.lossless_first.or(compression.reason)
+                } else {
+                    compression.reason
+                };
                 total = export.height();
                 Candidate::Export(export)
             }
@@ -273,7 +368,7 @@ impl Job {
                 max_height,
             } => Candidate::Webp(image.into_webp(max_width, max_height, limits.decode, check)?),
             Operation::OptimizePng | Operation::ConvertPng => Candidate::Png(image),
-            Operation::Inspect => unreachable!(),
+            Operation::Inspect | Operation::Video(_) => unreachable!(),
         };
         check()?;
         let mut stage = Stage::create(&source, &destination, &queue.state_dir)?;
@@ -288,6 +383,11 @@ impl Job {
         self.phase(index, Phase::Verifying);
         let info = stage.verify(&candidate, limits.decode, bytes, check)?;
         check()?;
+        if let Operation::Export(options) = operation
+            && let Some(limit) = options.fit
+        {
+            limit.check(info.bytes)?;
+        }
         let change = SizeChange::measure(source_info.bytes, info.bytes);
         let optimize = matches!(operation, Operation::OptimizePng)
             || matches!(operation, Operation::Export(o) if o.operation == ExportOperation::Optimize);
@@ -298,9 +398,74 @@ impl Job {
         self.phase(index, Phase::Committing);
         // Serialize the final cancellation check and the filesystem claim.
         // A published outcome is irrevocable, even before worker bookkeeping ends.
-        let _publication = self.0.report.lock().unwrap();
+        let publication = self.0.report.lock().unwrap();
         check()?;
-        let path = stage.commit()?;
+        self.automatic_input(index, &source)?;
+        let path = stage.commit(publication.origin == Origin::Automatic)?;
+        Ok(Outcome::Published { path, info, change })
+    }
+
+    fn video(
+        &self,
+        index: usize,
+        queue: &Queue,
+        source: PathBuf,
+        destination: Destination,
+        options: crate::video::VideoExport,
+    ) -> Result<Outcome, OutputError> {
+        use crate::video::{self, Update};
+        let start = Instant::now();
+        let check = || {
+            if self.0.cancelled.load(Ordering::Acquire) {
+                Err(MediaError::Cancelled.into())
+            } else if start.elapsed() >= video::TIMEOUT {
+                Err(MediaError::Timeout.into())
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
+        let mut stage = Stage::create(&source, &destination, &queue.state_dir)?;
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let scratch = builder
+            .prefix("clip-")
+            .tempdir_in(&queue.state_dir)
+            .map_err(|_| OutputError::Write)?;
+        let movie = scratch.path().join(options.filename());
+        self.phase(index, Phase::Processing);
+        let (input, info, result) =
+            video::encode(&source, &movie, options, check, |update| match update {
+                Update::Progress(completed) => {
+                    self.0.report.lock().unwrap().items[index].progress = Progress::Rows {
+                        completed,
+                        total: 100,
+                    }
+                }
+                Update::Verifying => self.phase(index, Phase::Verifying),
+            })?;
+        {
+            let mut report = self.0.report.lock().unwrap();
+            report.items[index].info = Some(input);
+            report.items[index].video = Some(result);
+        }
+        check()?;
+        let change = SizeChange::measure(input.bytes, info.bytes);
+        if options.optimize
+            && let SizeChange::Increased(increase) = change
+        {
+            return Ok(Outcome::SkippedLarger { increase });
+        }
+        stage.stage_video(&movie, info, check)?;
+        self.phase(index, Phase::Committing);
+        let publication = self.0.report.lock().unwrap();
+        check()?;
+        self.automatic_input(index, &source)?;
+        let path = stage.commit(publication.origin == Origin::Automatic)?;
         Ok(Outcome::Published { path, info, change })
     }
 }
@@ -310,6 +475,17 @@ struct Work {
     pending: VecDeque<(Job, usize)>,
     running: Vec<(Job, usize)>,
     closing: bool,
+}
+
+impl Work {
+    // Limit expensive codec sessions independently of the image worker
+    // preference. A long line of videos must not block an idle image worker.
+    fn next_slot(&self) -> Option<usize> {
+        let video_slot = self.running.iter().filter(|(job, _)| job.0.video).count() < 2;
+        self.pending
+            .iter()
+            .position(|(job, _)| video_slot || !job.0.video)
+    }
 }
 
 struct Queue {
@@ -328,11 +504,12 @@ impl Queue {
                 let work = self.work.lock().unwrap();
                 let mut work = self
                     .ready
-                    .wait_while(work, |w| w.pending.is_empty() && !w.closing)
+                    .wait_while(work, |w| !w.closing && w.next_slot().is_none())
                     .unwrap();
-                let Some(item) = work.pending.pop_front() else {
+                let Some(slot) = work.next_slot() else {
                     break;
                 };
+                let item = work.pending.remove(slot).unwrap();
                 work.running.push(item.clone());
                 item
             };
@@ -349,6 +526,9 @@ impl Queue {
             };
             report.finish(index, outcome);
             job.0.changed.notify_all();
+            if job.0.video {
+                self.ready.notify_one();
+            }
         }
     }
 }
@@ -407,6 +587,17 @@ impl Engine {
         }
         let plan = catalog.resolve(selection)?;
         let limits = self.queue.limits;
+        if inputs.len() > limits.queued + limits.workers {
+            return Err(SubmitError::Capacity);
+        }
+        // Never open files while holding the queue lock.
+        #[cfg(target_os = "macos")]
+        let versions = (origin == Origin::Automatic).then(|| {
+            inputs
+                .iter()
+                .map(|path| InputVersion::open(path).map(|(version, _)| version))
+                .collect()
+        });
         let mut work = self.queue.work.lock().unwrap();
         let available = limits.queued + limits.workers - work.running.len() - work.pending.len();
         if inputs.len() > available {
@@ -427,11 +618,17 @@ impl Engine {
                     progress: Progress::Indeterminate,
                     attempts: 0,
                     info: None,
+                    video: None,
+                    compression_reason: None,
+                    image_quality: None,
                     outcome: None,
                 })
                 .collect(),
         };
         let job = Job(Arc::new(State {
+            #[cfg(target_os = "macos")]
+            versions,
+            video: matches!(report.plan.operation, Operation::Video(_)),
             report: Mutex::new(report),
             changed: Condvar::new(),
             cancelled: AtomicBool::new(false),

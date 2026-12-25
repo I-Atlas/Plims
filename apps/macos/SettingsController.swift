@@ -9,10 +9,18 @@ final class SettingsController: NSObject, NSWindowDelegate, ObservableObject {
     let preferences: Preferences
     let shortcut: ShortcutController
     var cleanCache: (@MainActor () async -> String)?
+    var paste: () -> Void = {}
+    var optimizeOnce: () -> Void = {}
+    @Published var pendingFiles: [URL] = []
+    @Published var unavailableFolders: [URL] = []
+    @Published var clipboardNotice: String?
+    @Published var automationNotice: String?
     private var window: NSWindow?
+    var isVisible: Bool { window?.isVisible == true }
     @Published private(set) var loginStatus: SMAppService.Status = .notRegistered
     @Published private(set) var loginError: String?
     @Published private(set) var exclusionError: String?
+    @Published private(set) var clipboardExclusionError: String?
 
     init(preferences: Preferences, shortcut: ShortcutController) {
         self.preferences = preferences
@@ -54,6 +62,11 @@ final class SettingsController: NSObject, NSWindowDelegate, ObservableObject {
         preferences.reset()
         if let name = shortcut.shortcutNames.first { shortcut.selectShortcut(name) }
         exclusionError = nil
+        clipboardExclusionError = nil
+        clipboardNotice = nil
+        automationNotice = nil
+        pendingFiles = []
+        unavailableFolders = []
         if loginRequested { setLogin(false) }
     }
 
@@ -87,10 +100,27 @@ final class SettingsController: NSObject, NSWindowDelegate, ObservableObject {
         }
     }
 
-    func chooseExcludedApps() {
+    func chooseWatchedFolders() {
         guard let window else { return }
         let dialog = NSOpenPanel()
-        dialog.title = "Exclude apps from automatic reveal"
+        dialog.title = "Watch local folders"
+        dialog.prompt = "Watch"
+        dialog.message = "Process new and changed files in these folders and their subfolders. Choose up to \(WatchOptions.folderLimit - preferences.watchOptions.folders.count) more."
+        dialog.canChooseFiles = false
+        dialog.canChooseDirectories = true
+        dialog.canCreateDirectories = true
+        dialog.allowsMultipleSelection = true
+        dialog.resolvesAliases = false
+        dialog.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .OK else { return }
+            preferences.watchOptions.addFolders(dialog.urls)
+        }
+    }
+
+    func chooseExcludedApps(forClipboard: Bool) {
+        guard let window else { return }
+        let dialog = NSOpenPanel()
+        dialog.title = forClipboard ? "Exclude apps from clipboard processing" : "Exclude apps from automatic reveal"
         dialog.prompt = "Exclude"
         dialog.allowedContentTypes = [.applicationBundle]
         dialog.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
@@ -98,8 +128,14 @@ final class SettingsController: NSObject, NSWindowDelegate, ObservableObject {
         dialog.beginSheetModal(for: window) { [weak self] response in
             guard let self, response == .OK else { return }
             let ids = dialog.urls.compactMap { Bundle(url: $0)?.bundleIdentifier }
-            preferences.excludedBundleIDs.formUnion(ids)
-            exclusionError = ids.count == dialog.urls.count ? nil : "Some apps have no readable bundle identifier."
+            let error = ids.count == dialog.urls.count ? nil : "Some apps have no readable bundle identifier."
+            if forClipboard {
+                preferences.clipboardOptions.excludedBundleIDs.formUnion(ids)
+                clipboardExclusionError = error
+            } else {
+                preferences.excludedBundleIDs.formUnion(ids)
+                exclusionError = error
+            }
         }
     }
 }

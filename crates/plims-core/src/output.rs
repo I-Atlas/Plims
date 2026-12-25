@@ -29,26 +29,42 @@ pub enum OutputError {
     InvalidTemplate,
     #[error("could not write to private storage or the selected directory")]
     Write,
+    #[error("not enough space to save this file")]
+    StorageFull,
+    #[error("cannot reach the target size with these settings")]
+    TargetUnreachable,
     #[error("temporary storage limit exceeded")]
     TemporaryLimit,
     #[error("could not verify the encoded image against the requested output")]
     Verification,
     #[error("select a destination with fewer name collisions")]
     Conflict,
+    #[error("video processing failed ({0})")]
+    Video(&'static str),
     #[error(transparent)]
     Media(#[from] MediaError),
 }
 
 impl OutputError {
+    fn from_write(error: &io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Self::StorageFull,
+            _ => Self::Write,
+        }
+    }
+
     pub fn code(self) -> &'static str {
         match self {
             Self::InvalidDestination => "invalid_destination",
             Self::InvalidTemplate => "invalid_template",
             Self::Write => "write_failed",
+            Self::StorageFull => "storage_full",
+            Self::TargetUnreachable => "target_unreachable",
             Self::TemporaryLimit => "temporary_limit",
             Self::Verification => "verification_failed",
             Self::Conflict => "output_conflict",
             Self::Media(error) => error.code(),
+            Self::Video(code) => code,
         }
     }
 }
@@ -105,25 +121,44 @@ impl SizeChange {
     }
 }
 
+// A scoped fault on one worker lets tests exercise a full volume without
+// touching machine-wide quotas or consuming actual free space.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_NEXT_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 struct LimitedWriter<'a> {
     file: &'a mut NamedTempFile,
     remaining: u64,
-    exhausted: bool,
+    failure: Option<OutputError>,
 }
 
 impl Write for LimitedWriter<'_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         if data.len() as u64 > self.remaining {
-            self.exhausted = true;
+            self.failure = Some(OutputError::TemporaryLimit);
             return Err(io::Error::other("temporary storage limit"));
         }
-        let written = self.file.write(data)?;
+        #[cfg(test)]
+        let result = if FAIL_NEXT_WRITE.replace(false) {
+            Err(io::Error::from(io::ErrorKind::StorageFull))
+        } else {
+            self.file.write(data)
+        };
+        #[cfg(not(test))]
+        let result = self.file.write(data);
+        let written = result.inspect_err(|error| {
+            self.failure = Some(OutputError::from_write(error));
+        })?;
         self.remaining -= written as u64;
         Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
+        self.file.flush().inspect_err(|error| {
+            self.failure = Some(OutputError::from_write(error));
+        })
     }
 }
 
@@ -194,9 +229,9 @@ impl Stage {
             .prefix(".plims-")
             .suffix(".part")
             .tempfile_in(&directory)
-            .map_err(|_| OutputError::Write)?;
+            .map_err(|error| OutputError::from_write(&error))?;
         #[cfg(unix)]
-        let journal = register(&file, state).map_err(|_| OutputError::Write)?;
+        let journal = register(&file, state).map_err(|error| OutputError::from_write(&error))?;
         #[cfg(not(unix))]
         let _ = state;
         Ok(Self {
@@ -223,22 +258,24 @@ impl Stage {
         let mut writer = LimitedWriter {
             file: &mut self.file,
             remaining: limit,
-            exhausted: false,
+            failure: None,
         };
         let result = match image {
             Candidate::Png(png) => png.encode(&mut writer, check, progress),
             Candidate::Export(export) => export.encode(&mut writer, check, progress),
             Candidate::Webp(webp) => webp.encode(&mut writer, check),
         };
-        if writer.exhausted {
-            return Err(OutputError::TemporaryLimit);
+        // Preserve the actual storage failure even if the encoder wraps
+        // all writer errors as a generic codec failure.
+        if let Some(error) = writer.failure {
+            return Err(error);
         }
         result?;
         writer
             .file
             .as_file()
             .sync_all()
-            .map_err(|_| OutputError::Write)?;
+            .map_err(|error| OutputError::from_write(&error))?;
         Ok(limit - writer.remaining)
     }
 
@@ -293,7 +330,63 @@ impl Stage {
         Ok(info)
     }
 
-    pub(crate) fn commit(&self) -> Result<PathBuf, OutputError> {
+    /// Import the privately encoded and reopened movie into the same
+    /// ownership journal and exclusive publication path as an image.
+    pub(crate) fn stage_video(
+        &mut self,
+        candidate: &Path,
+        info: ImageInfo,
+        check: impl Fn() -> Result<(), OutputError>,
+    ) -> Result<(), OutputError> {
+        use std::io::Read;
+        let mut file = plims_media::open_input(candidate)?;
+        let original = file.metadata().map_err(|_| OutputError::Verification)?;
+        if original.len() != info.bytes || info.bytes == 0 {
+            return Err(OutputError::Verification);
+        }
+        let mut buffer = vec![0; 512 * 1024];
+        let mut remaining = info.bytes;
+        while remaining != 0 {
+            check()?;
+            let n = remaining.min(buffer.len() as u64) as usize;
+            file.read_exact(&mut buffer[..n])
+                .map_err(|_| OutputError::Verification)?;
+            self.file
+                .write_all(&buffer[..n])
+                .map_err(|e| OutputError::from_write(&e))?;
+            remaining -= n as u64;
+        }
+        self.file
+            .as_file()
+            .sync_all()
+            .map_err(|e| OutputError::from_write(&e))?;
+        let after = file.metadata().map_err(|_| OutputError::Verification)?;
+        let fingerprint = self.fingerprint()?;
+        if after.len() != original.len()
+            || original.modified().ok() != after.modified().ok()
+            || fingerprint.0 != info.bytes
+        {
+            return Err(OutputError::Verification);
+        }
+        let extension = match info.media_type {
+            "video/mp4" => "mp4",
+            "video/quicktime" => "mov",
+            _ => return Err(OutputError::Verification),
+        };
+        self.verified = Some(Verified {
+            fingerprint,
+            name: Name::expand(
+                &self.source,
+                self.template.as_ref(),
+                info.width,
+                info.height,
+                extension,
+            )?,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn commit(&self, automatic: bool) -> Result<PathBuf, OutputError> {
         let verified = self.verified.as_ref().ok_or(OutputError::Verification)?;
         let name = &verified.name;
         let directory = self.directory.join(&name.folders);
@@ -312,6 +405,17 @@ impl Stage {
         }
         // A hard link claims the final name atomically, on this volume only.
         // Dropping the private name afterwards cannot remove the public link.
+        #[cfg(target_os = "macos")]
+        if !crate::discovery::mark_generated(self.file.as_file())
+            && automatic
+            && self.template.is_some()
+        {
+            // A custom name lacks the standard .plims suffix. Without the
+            // marker the export could become its own next automatic input.
+            return Err(OutputError::Write);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = automatic;
         for candidate in name.candidates() {
             if verified.fingerprint != self.fingerprint()? {
                 return Err(OutputError::Verification);
@@ -333,7 +437,7 @@ impl Stage {
             match result {
                 Ok(()) => return Ok(directory.join(&candidate)),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(_) => return Err(OutputError::Write),
+                Err(error) => return Err(OutputError::from_write(&error)),
             }
         }
         Err(OutputError::Conflict)
@@ -478,7 +582,7 @@ mod verification_tests {
                 stage.verify(&expected, limits, bytes.len() as u64, check),
                 Err(OutputError::Verification)
             );
-            assert_eq!(stage.commit(), Err(OutputError::Verification));
+            assert_eq!(stage.commit(false), Err(OutputError::Verification));
         }
         assert_eq!(fs::read(source).unwrap(), png);
         assert_eq!(fs::read_dir(out.path()).unwrap().count(), 1);

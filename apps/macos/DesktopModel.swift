@@ -14,7 +14,7 @@ actor JobBridge {
         self.memory = UInt32(memory)
     }
 
-    func submit(_ paths: [String], dropped: Bool, options: ImageOptions) -> DesktopSubmission {
+    func submit(_ paths: [String], dropped: Bool, options: ImageOptions, automatic: Bool = false) -> DesktopSubmission {
         guard !stopped else { return DesktopSubmission(jobId: nil, error: "shutdown") }
         if engine == nil {
             do {
@@ -33,6 +33,13 @@ actor JobBridge {
             }
         }
         guard let engine else { return DesktopSubmission(jobId: nil, error: "worker_failed") }
+        if automatic { return engine.submitAutomatic(paths: paths, export: options.batchExport) }
+        if options.batchRelativeDirectory != nil, paths.count == 1 {
+            return engine.submitBatchItem(source: paths[0], export: options.batchExport)
+        }
+        if options.video != nil {
+            return engine.submitVideo(paths: paths, dropped: dropped, export: options.batchExport)
+        }
         return engine.submitConfigured(
             paths: paths, dropped: dropped, request: options.request, outputDirectory: options.directory?.path,
             nameTemplate: options.nameTemplate.isEmpty ? nil : options.nameTemplate,
@@ -54,12 +61,12 @@ actor JobBridge {
     }
 }
 
-/// Clipboard reads are limited to file references during explicit cache
-/// cleanup. Auto-copy checks only the revision observed when the user dropped.
+/// Result actions read only the revision, except for file references
+/// protected during explicit cache cleanup. Clipboard intake is separate.
 @MainActor
 protocol ResultClipboard {
     var revision: Int { get }
-    func write(_ urls: [URL]) -> Bool
+    func write(_ urls: [URL], revision: Int) -> Bool
     func referencedFiles() -> [URL]?
 }
 
@@ -67,11 +74,8 @@ protocol ResultClipboard {
 struct SystemClipboard: ResultClipboard {
     var revision: Int { NSPasteboard.general.changeCount }
 
-    func write(_ urls: [URL]) -> Bool {
-        guard !urls.isEmpty else { return false }
-        let board = NSPasteboard.general
-        board.clearContents()
-        return board.writeObjects(urls.map { $0 as NSURL })
+    func write(_ urls: [URL], revision: Int) -> Bool {
+        ClipboardIO().writeFiles(urls, revision: revision)
     }
 
     func referencedFiles() -> [URL]? {
@@ -96,19 +100,27 @@ final class DesktopModel: ObservableObject {
             if notice != nil { notice = nil }
         }
     }
+    @Published var videoSettings: VideoOptions
     @Published var shortcut = ""
     @Published var hovering = false
     @Published var strongDrop = false
     @Published var dropPreview: String?
+    @Published var batchDrop = false
+    @Published var videoDrop = false
+    @Published var editingVideo = false
     @Published var selectedID: String?
     @Published var previewURL: URL?
     @Published var editingItem: CardItem?
+    var fittingResult = false
+    let comparison = CompareController()
+    var onCompare: (() -> Void)?
+    var onCompareExport: (() -> Void)?
     @Published var optionsExpanded = false { didSet { onLayoutChange?() } }
     @Published var passive = false { didSet { onLayoutChange?() } }
     @Published private(set) var lastDismissed: CardItem?
 
     let preferences: Preferences
-    private let bridge: JobBridge
+    let bridge: JobBridge
     private let cache: ExportCache
     private let clipboard: any ResultClipboard
     private var watch: Task<Void, Never>?
@@ -116,13 +128,19 @@ final class DesktopModel: ObservableObject {
     private var stopped = false
     private var activeDrags: Set<URL> = []
     private var copyRevisions: [UInt64: Int] = [:]
+    private var watchedJobs: Set<UInt64> = []
+    private var pastedInputs: [URL: ClipboardInput] = [:]
+    var onWatchedResult: (() -> Void)?
     private var subscriptions: Set<AnyCancellable> = []
     private struct Run {
         let options: ImageOptions
         let initial: ImageOptions
         let previousID: String?
+        let watched: Bool
     }
     private var runs: [String: Run] = [:]
+    var onBatch: (([URL], ImageOptions, VideoOptions) -> Void)?
+    lazy var batch = BatchModel(bridge: bridge, preferences: preferences, cache: cache, defaults: settings)
     var onLayoutChange: (() -> Void)?
     var onSubmission: (() -> Void)?
     var onFinished: ((_ copied: Bool) -> Void)?
@@ -134,6 +152,11 @@ final class DesktopModel: ObservableObject {
         self.cache = cache
         self.clipboard = clipboard
         settings = preferences.imageOptions
+        videoSettings = preferences.videoOptions
+        comparison.onClose = { [weak self] in self?.releasePastedInputs() }
+        preferences.$videoOptions.dropFirst().sink { [weak self] value in
+            self?.videoSettings = value
+        }.store(in: &subscriptions)
         configureOutput(preferences.outputPolicy, folder: preferences.folder, template: preferences.nameTemplate)
         preferences.$imageOptions.dropFirst().sink { [weak self] value in
             guard let self else { return }
@@ -182,6 +205,8 @@ final class DesktopModel: ObservableObject {
             hovering = false
             strongDrop = false
             dropPreview = nil
+            batchDrop = false
+            videoDrop = false
         } else {
             watchIfNeeded()
         }
@@ -190,41 +215,106 @@ final class DesktopModel: ObservableObject {
     /// Keep a headless snapshot consumer only when completion has a side effect
     /// or Silent was chosen. The hosting view is detached while hidden.
     private var needsCompletion: Bool {
-        !copyRevisions.isEmpty || preferences.presentation == .silent ||
+        batch.running || !copyRevisions.isEmpty || !watchedJobs.isEmpty || preferences.presentation == .silent ||
             items.contains { $0.pending && runs[$0.id]?.options.temporary == true }
     }
 
-    func submit(_ urls: [URL], dropped: Bool, selection: ImageOptions? = nil, replacing item: CardItem? = nil) async {
+    func submit(_ urls: [URL], dropped: Bool, selection: ImageOptions? = nil,
+                videoSelection: VideoOptions? = nil, replacing item: CardItem? = nil) async {
         guard !stopped, !urls.isEmpty else { return }
-        let options = selection ?? settings
-        notice = options.validation
-        guard notice == nil else { return }
-        let paths = urls.map(\.path)
+        var options = selection ?? settings
+        // A pasted image has no user-owned sibling directory. Never place
+        // an edited result in its short-lived source staging area.
+        if let source = urls.first, isPasted(source), options.directory == nil {
+            options.temporary = true
+        }
+        let movie = videoSelection ?? videoSettings
         let revision = dropped && preferences.autoCopy ? clipboard.revision : nil
+        if item == nil, let onBatch,
+           await BatchRouting.requiresWindow(urls, threshold: preferences.batchThreshold) {
+            if !stopped { onBatch(urls, options, movie) }
+            return
+        }
+        guard !stopped else { return }
+        if options.video == nil && urls.allSatisfy({ VideoOptions.matches($0.path) }) {
+            options = options.forVideo(movie)
+        }
+        notice = nil
+        let result = await enqueue(urls, options: options, dropped: dropped, revision: revision, replacing: item)
+        if let message = result.error { notice = message }
+    }
+
+    enum Admission {
+        case accepted, busy, rejected(String)
+        var error: String? {
+            switch self {
+            case .accepted: nil
+            case .busy: DesktopModel.submissionError("capacity")
+            case .rejected(let message): message
+            }
+        }
+    }
+
+    nonisolated static func submissionError(_ code: String?) -> String {
+        switch code {
+        case "capacity": "Queue full. Try a smaller batch or wait for current jobs."
+        case "storage_failed": "Can’t open Plims storage in Application Support."
+        case "invalid_export": "Check format, size and quality."
+        case "invalid_template": "Check the filename template in Settings."
+        case "invalid_destination": "Select a local output folder."
+        case "unavailable_codec": "This format is unavailable."
+        default: "Can’t start the job. Try reopening Plims."
+        }
+    }
+
+    /// The watch binding uses saved defaults, never a one-off panel edit.
+    func submitWatched(_ url: URL) async -> Admission {
+        var options = preferences.imageOptions
+        if VideoOptions.matches(url.path) {
+            options = options.forVideo(preferences.videoOptions)
+        } else {
+            options.directory = preferences.outputPolicy == .folder ? preferences.folder : nil
+            options.temporary = preferences.outputPolicy == .temporary
+            options.nameTemplate = preferences.nameTemplate
+        }
+        let revision = preferences.watchOptions.copyBack ? clipboard.revision : nil
+        return await enqueue([url], options: options, watched: true, revision: revision)
+    }
+
+    /// An explicit Paste creates normal editable cards. Keep their source
+    /// available for reruns, separate from the user-managed temporary exports.
+    func submitPaste(_ input: ClipboardInput, selection: ImageOptions) async -> Admission {
+        var options = selection
+        options.directory = nil
+        options.temporary = true
+        options.nameTemplate = ""
+        let result = await enqueue(input.urls, options: options, revision: nil)
+        if case .accepted = result { pastedInputs[input.directory] = input }
+        return result
+    }
+
+    private func enqueue(_ urls: [URL], options: ImageOptions, dropped: Bool = false, watched: Bool = false,
+                         revision: Int?, replacing item: CardItem? = nil) async -> Admission {
+        if let issue = options.validation { return .rejected(issue) }
+        let paths = urls.map(\.path)
         let initial = item.map { initialOptions(for: $0) } ?? options
         var resolved = options
         if options.temporary {
             do {
                 resolved.directory = try await cache.directory()
             } catch {
-                notice = "Can’t open temporary storage. Choose an output folder."
-                return
+                return .rejected("Can’t open temporary storage. Choose an output folder.")
             }
         }
-        let submission = await bridge.submit(paths, dropped: dropped, options: resolved)
-        guard !stopped else { return }
+        guard !stopped, !Task.isCancelled else { return .rejected("Job cancelled.") }
+        if watched && preferences.watchOptions.paused { return .busy }
+        let submission = await bridge.submit(paths, dropped: dropped, options: resolved, automatic: watched)
+        guard !stopped else { return .rejected("Plims is closing.") }
         guard let jobID = submission.jobId else {
-            switch submission.error {
-            case "capacity": notice = "Queue full. Try a smaller batch or wait for current jobs."
-            case "storage_failed": notice = "Can’t open Plims storage in Application Support."
-            case "invalid_export": notice = "Check format, size and quality."
-            case "invalid_template": notice = "Check the filename template in Settings."
-            case "invalid_destination": notice = "Select a local output folder."
-            case "unavailable_codec": notice = "This format is unavailable."
-            default: notice = "Can’t start the job. Try reopening Plims."
-            }
-            return
+            if submission.error == "capacity" { return .busy }
+            return .rejected(Self.submissionError(submission.error))
         }
+        if watched { watchedJobs.insert(jobID) }
         copyRevisions[jobID] = revision
         let cards = paths.enumerated().map { index, path in
             CardItem(jobID: jobID, index: UInt32(index), source: path, phase: "queued",
@@ -232,13 +322,19 @@ final class DesktopModel: ObservableObject {
                      destination: nil, error: nil)
         }
         for card in cards {
-            runs[card.id] = Run(options: options, initial: initial, previousID: item?.id)
+            runs[card.id] = Run(options: options, initial: initial, previousID: item?.id, watched: watched)
         }
         items.insert(contentsOf: cards, at: 0)
-        selectedID = cards.first?.id
-        optionsExpanded = false
-        onSubmission?()
+        if watched {
+            onWatchedResult?()
+            onLayoutChange?()
+        } else {
+            selectedID = cards.first?.id
+            optionsExpanded = false
+            onSubmission?()
+        }
         watchIfNeeded()
+        return .accepted
     }
 
     func rerun(_ item: CardItem, options: ImageOptions) {
@@ -246,7 +342,7 @@ final class DesktopModel: ObservableObject {
         Task { await submit([URL(fileURLWithPath: item.source)], dropped: false, selection: options, replacing: item) }
     }
 
-    private func watchIfNeeded() {
+    func watchIfNeeded() {
         guard visible || needsCompletion, !stopped, watch == nil, items.contains(where: \.pending) else { return }
         watch = Task { [weak self] in
             while !Task.isCancelled {
@@ -276,15 +372,7 @@ final class DesktopModel: ObservableObject {
             let index = Int(items[i].index)
             guard snapshot.indices.contains(index), snapshot[index].index == items[i].index else { continue }
             let item = snapshot[index]
-            updated[i] = CardItem(
-                jobID: jobID, index: item.index, source: item.source,
-                phase: item.phase, status: item.status, progress: item.progress,
-                inputBytes: item.inputBytes, outputBytes: item.outputBytes,
-                destination: item.destination, error: item.error,
-                inputWidth: item.inputWidth, inputHeight: item.inputHeight,
-                outputWidth: item.outputWidth, outputHeight: item.outputHeight,
-                inputFormat: item.inputFormat, outputFormat: item.outputFormat, inputTransparent: item.inputTransparent
-            )
+            updated[i] = CardItem(jobID: jobID, item: item)
             if let path = updated[i].resultPath, let run = runs[updated[i].id] {
                 if let id = run.previousID { replaced.insert(id) }
                 if run.options.temporary { temporary.append(URL(fileURLWithPath: path)) }
@@ -305,12 +393,25 @@ final class DesktopModel: ObservableObject {
         }
         if !snapshot.contains(where: { $0.status == "pending" }) {
             Task { await bridge.forget(jobID) }
+            let watched = watchedJobs.remove(jobID) != nil
             var copied = false
-            if let revision = copyRevisions.removeValue(forKey: jobID), clipboard.revision == revision {
-                copied = copyFiles(items.filter { $0.jobID == jobID })
+            if let revision = copyRevisions.removeValue(forKey: jobID),
+               !watched || (preferences.watchOptions.copyBack && !preferences.watchOptions.paused) {
+                copied = copyFiles(items.filter { $0.jobID == jobID }, revision: revision)
             }
+            if watched { trimWatchedResults() }
             if !items.contains(where: \.pending) { onFinished?(copied) }
         }
+    }
+
+    /// Leave manual results alone. An unattended watch must not grow the
+    /// in-memory list forever, even when the panel is never opened.
+    private func trimWatchedResults() {
+        let older = items.lazy.filter { !$0.pending && self.runs[$0.id]?.watched == true }.dropFirst(64)
+        let ids = Set(older.map(\.id)).subtracting([selectedID, editingItem?.id].compactMap { $0 })
+        guard !ids.isEmpty else { return }
+        items.removeAll { ids.contains($0.id) }
+        for id in ids { runs.removeValue(forKey: id) }
     }
 
     func cancel(_ item: CardItem) {
@@ -329,12 +430,26 @@ final class DesktopModel: ObservableObject {
         guard let first = finished.first else { return }
         notice = nil
         if let old = lastDismissed { runs.removeValue(forKey: old.id) }
-        lastDismissed = first
+        lastDismissed = isPasted(URL(fileURLWithPath: first.source)) ? nil : first
         let ids = Set(finished.map(\.id))
         items.removeAll { ids.contains($0.id) }
-        for card in finished.dropFirst() { runs.removeValue(forKey: card.id) }
+        for card in finished where card.id != lastDismissed?.id { runs.removeValue(forKey: card.id) }
+        releasePastedInputs()
         if selected == nil { selectedID = items.first?.id }
         onLayoutChange?()
+    }
+
+    func isPasted(_ url: URL) -> Bool {
+        !pastedInputs.isEmpty && pastedInputs[url.deletingLastPathComponent()] != nil
+    }
+
+    func releasePastedInputs() {
+        guard !pastedInputs.isEmpty else { return }
+        let active = Set(items.map(\.source)).union(comparison.protectedFiles.map(\.path))
+        for (root, input) in pastedInputs where !input.urls.contains(where: { active.contains($0.path) }) {
+            pastedInputs[root] = nil
+            Task { await input.remove() }
+        }
     }
 
     func restoreLast() {
@@ -355,7 +470,7 @@ final class DesktopModel: ObservableObject {
     }
 
     func cleanCache() async -> String {
-        var protected = activeDrags
+        var protected = activeDrags.union(batch.protectedFiles).union(comparison.protectedFiles)
         for card in items + [lastDismissed].compactMap({ $0 }) {
             protected.insert(URL(fileURLWithPath: card.source))
             if let path = card.resultPath { protected.insert(URL(fileURLWithPath: path)) }
@@ -383,10 +498,10 @@ final class DesktopModel: ObservableObject {
         if let url = committedURL(item) { select([url]) }
     }
 
-    private func copyFiles(_ cards: [CardItem]) -> Bool {
+    private func copyFiles(_ cards: [CardItem], revision: Int? = nil) -> Bool {
         let urls = cards.compactMap { $0.resultPath.map { URL(fileURLWithPath: $0) } }
         guard !urls.isEmpty else { return false }
-        return clipboard.write(urls)
+        return clipboard.write(urls, revision: revision ?? clipboard.revision)
     }
 
     func copyAll() {
@@ -397,7 +512,7 @@ final class DesktopModel: ObservableObject {
 
     func copyResult(_ item: CardItem, write: ((URL) -> Bool)? = nil) {
         guard let url = committedURL(item) else { return }
-        let copied = write?(url) ?? clipboard.write([url])
+        let copied = write?(url) ?? clipboard.write([url], revision: clipboard.revision)
         notice = copied ? "Result copied to the clipboard." : "Can’t copy this file."
         if copied { onFinished?(true) }
     }
@@ -406,6 +521,9 @@ final class DesktopModel: ObservableObject {
         stopped = true
         watch?.cancel()
         setVisible(false)
+        await batch.shutdown()
         await bridge.shutdown()
+        for input in pastedInputs.values { await input.remove() }
+        pastedInputs.removeAll()
     }
 }

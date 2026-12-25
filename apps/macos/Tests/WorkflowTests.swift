@@ -7,7 +7,8 @@ enum WorkflowTests {
         var files: [URL] = []
         var revision = 0
         var available = true
-        func write(_ urls: [URL]) -> Bool {
+        func write(_ urls: [URL], revision expected: Int) -> Bool {
+            guard expected == revision else { return false }
             files = urls
             revision += 1
             return true
@@ -124,8 +125,9 @@ enum WorkflowTests {
     private static func checkReveal(_ model: DesktopModel) {
         let supported = DragMonitor.supports([URL(fileURLWithPath: "/tmp/Photo.JPEG")], codecs: model.settings.codecs)
         precondition(supported)
+        precondition(DragMonitor.supports([URL(fileURLWithPath: "/tmp/clip.MOV")], codecs: model.settings.codecs))
         precondition(!DragMonitor.supports([URL(string: "https://example.invalid/a.png")!,
-                                           URL(fileURLWithPath: "/tmp/movie.mov")], codecs: model.settings.codecs))
+                                           URL(fileURLWithPath: "/tmp/movie.m3u8")], codecs: model.settings.codecs))
         func allows(_ mode: RevealMode, flags: NSEvent.ModifierFlags = [], excluded: Bool = false) -> Bool {
             DragMonitor.shouldReveal(mode: mode, flags: flags, modifier: .option,
                                      source: "Finder", exclusions: excluded ? ["Finder"] : [], supported: supported)

@@ -25,6 +25,18 @@ private final class DelayedEngine: DesktopEngineProtocol, @unchecked Sendable {
         return submitRequest(paths: paths, dropped: dropped, request: request)
     }
 
+    func submitVideo(paths: [String], dropped: Bool, export: BatchExport) -> DesktopSubmission {
+        preconditionFailure("Unexpected video submission")
+    }
+
+    func submitAutomatic(paths: [String], export: BatchExport) -> DesktopSubmission {
+        preconditionFailure("Unexpected automatic submission")
+    }
+
+    func submitBatchItem(source: String, export: BatchExport) -> DesktopSubmission {
+        preconditionFailure("Unexpected batch submission")
+    }
+
     func snapshot(jobId: UInt64) -> [DesktopItem] {
         let first = lock.withLock { reads += 1; return reads == 1 }
         if first { _ = release.wait(timeout: .now() + 5) }
@@ -47,6 +59,14 @@ struct DesktopTests {
         _ = NSApplication.shared
         PreferencesTests.run()
         try await WorkflowTests.run()
+        try await ClipboardIOTests.run()
+        try await FolderWatcherTests.run()
+        try await InputAutomationTests.run()
+        try await BatchModelTests.run()
+        try await BatchRunnerTests.run()
+        try await VideoTests.run()
+        try await FitTests.run()
+        try await CompareTests.run()
         checkPlacement()
         checkMenu()
         checkOptions()
@@ -123,10 +143,25 @@ struct DesktopTests {
         let commands = PlimsMenu(shortcut: shortcut, show: {}, choose: { requests += 1 })
         let menu = commands.menu
         precondition(shortcut.conflict && menu.items.contains { $0.title.contains("unavailable") })
-        let index = menu.indexOfItem(withTitle: "Choose Images…")
+        let index = menu.indexOfItem(withTitle: "Choose Files…")
         precondition(index >= 0 && menu.items[index].isEnabled)
         menu.performActionForItem(at: index)
         precondition(requests == 1)
+        commands.openBatch = { requests += 1 }
+        let batch = menu.indexOfItem(withTitle: "Open Batch…")
+        precondition(batch >= 0 && menu.items[batch].isEnabled)
+        menu.performActionForItem(at: batch)
+        precondition(requests == 2)
+        commands.paste = { requests += 1 }
+        commands.optimizeOnce = { requests += 1 }
+        commands.togglePause = { requests += 1 }
+        for title in ["Paste", "Optimize Once", "Pause Automation"] {
+            let item = menu.indexOfItem(withTitle: title)
+            precondition(item >= 0 && menu.items[item].isEnabled)
+            menu.performActionForItem(at: item)
+        }
+        commands.updateAutomation(paused: true)
+        precondition(requests == 5 && menu.indexOfItem(withTitle: "Resume Automation") >= 0)
         shortcut.stop()
     }
 

@@ -1,5 +1,6 @@
 //! Names are data, never paths provided to an encoder. Preview and commit use the
 //! same expansion and suffixes. Only commit creates folders or claims a name.
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -10,7 +11,11 @@ use crate::images::codec;
 use plims_media::local_path;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct NameTemplate(String);
+pub struct NameTemplate {
+    stem: Option<String>,
+    // Literal input directories must never be expanded as template tokens.
+    folders: PathBuf,
+}
 
 impl NameTemplate {
     pub fn parse(template: &str) -> Result<Self, OutputError> {
@@ -38,7 +43,10 @@ impl NameTemplate {
         if test.contains(['{', '}']) || !safe_stem(&test) {
             return Err(OutputError::InvalidTemplate);
         }
-        Ok(Self(stem))
+        Ok(Self {
+            stem: Some(stem),
+            folders: PathBuf::new(),
+        })
     }
 }
 
@@ -87,13 +95,13 @@ impl Name {
         extension: &'static str,
     ) -> Result<Self, OutputError> {
         let stem = source.file_stem().ok_or(OutputError::InvalidDestination)?;
-        if let Some(template) = template {
+        let folders = template.map_or_else(PathBuf::new, |t| t.folders.clone());
+        if let Some(pattern) = template.and_then(|t| t.stem.as_ref()) {
             if stem.len() > 255 {
                 return Err(OutputError::InvalidTemplate);
             }
             // Insert the original stem last. Braces in a filename are literals.
-            let expanded = template
-                .0
+            let expanded = pattern
                 .replace("{width}", &width.to_string())
                 .replace("{height}", &height.to_string())
                 .replace(
@@ -105,7 +113,7 @@ impl Name {
             }
             let path = Path::new(&expanded);
             Ok(Self {
-                folders: path.parent().ok_or(OutputError::InvalidTemplate)?.into(),
+                folders: folders.join(path.parent().ok_or(OutputError::InvalidTemplate)?),
                 stem: path.file_name().ok_or(OutputError::InvalidTemplate)?.into(),
                 extension,
             })
@@ -114,7 +122,7 @@ impl Name {
             let mut stem = stem.to_owned();
             stem.push(".plims");
             Ok(Self {
-                folders: PathBuf::new(),
+                folders,
                 stem,
                 extension,
             })
@@ -135,6 +143,36 @@ impl Name {
 }
 
 impl Destination {
+    /// Keep a discovered subtree under the selected output root. Publication
+    /// opens these components with the same no-follow walk as template folders.
+    pub fn preserving(self, relative: &str) -> Result<Self, OutputError> {
+        if relative.is_empty() {
+            return Ok(self);
+        }
+        if relative.split('/').count() > 64
+            || relative
+                .split('/')
+                .any(|part| matches!(part, "" | "." | "..") || part.contains(['\\', ':', '\0']))
+        {
+            return Err(OutputError::InvalidDestination);
+        }
+        let (directory, stem) = match self {
+            Self::Directory(dir) => (dir, None),
+            Self::Named {
+                directory: Some(dir),
+                template,
+            } => (dir, template.stem),
+            _ => return Err(OutputError::InvalidDestination),
+        };
+        Ok(Self::Named {
+            directory: Some(directory),
+            template: NameTemplate {
+                stem,
+                folders: relative.into(),
+            },
+        })
+    }
+
     pub fn configured(
         directory: Option<PathBuf>,
         template: Option<&str>,
@@ -185,16 +223,35 @@ impl Destination {
         width: u32,
         height: u32,
     ) -> Result<PathBuf, OutputError> {
-        let extension = codec(format)
-            .filter(|c| c.write)
-            .ok_or(OutputError::InvalidDestination)?
-            .extension;
+        self.preview_avoiding(source, format, width, height, &HashSet::new())
+    }
+
+    pub fn preview_avoiding(
+        &self,
+        source: &Path,
+        format: Format,
+        width: u32,
+        height: u32,
+        planned: &HashSet<PathBuf>,
+    ) -> Result<PathBuf, OutputError> {
+        let extension = match format {
+            Format::Mp4 => "mp4",
+            Format::Mov => "mov",
+            _ => {
+                codec(format)
+                    .filter(|c| c.write)
+                    .ok_or(OutputError::InvalidDestination)?
+                    .extension
+            }
+        };
         let name = Name::expand(source, self.template(), width, height, extension)?;
         let root = self.root(source)?;
         let directory = root.join(&name.folders);
-        let mut candidates = name.candidates();
+        let mut candidates = name
+            .candidates()
+            .filter(|file| !planned.contains(&directory.join(file)));
         if root.as_os_str().is_empty() {
-            return Ok(directory.join(candidates.next().unwrap()));
+            return Ok(directory.join(candidates.next().ok_or(OutputError::Conflict)?));
         }
         #[cfg(unix)]
         {
@@ -205,7 +262,7 @@ impl Destination {
                 .map_err(|_| OutputError::InvalidDestination)?;
             let root = unix::open_root(&canonical)?;
             let Some(folder) = unix::descend(&root, &name.folders, false)? else {
-                return Ok(directory.join(candidates.next().unwrap()));
+                return Ok(directory.join(candidates.next().ok_or(OutputError::Conflict)?));
             };
             for candidate in candidates {
                 match statat(&folder, &candidate, AtFlags::SYMLINK_NOFOLLOW) {
@@ -272,7 +329,7 @@ pub(super) mod unix {
             if create {
                 match mkdirat(&parent, component, Mode::RWXU) {
                     Ok(()) | Err(Errno::EXIST) => (),
-                    Err(_) => return Err(OutputError::Write),
+                    Err(error) => return Err(OutputError::from_write(&error.into())),
                 }
             }
             parent = match openat(&parent, component, FLAGS, Mode::empty()) {

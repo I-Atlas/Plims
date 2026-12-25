@@ -62,6 +62,22 @@ struct DropzoneView: View {
             } else if model.canRestore {
                 tool("arrow.uturn.backward", "Restore last result  ⌘Z", action: model.restoreLast)
             }
+            tool("film", "Video export settings", active: model.editingVideo) {
+                model.editingVideo.toggle()
+            }
+            .popover(isPresented: $model.editingVideo, arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack {
+                        Text("Video export").font(.headline)
+                        Spacer()
+                        Button("Done") { model.editingVideo = false }.keyboardShortcut(.defaultAction)
+                    }
+                    VideoControls(settings: $model.videoSettings)
+                    Button("Use video defaults") { model.videoSettings = preferences.videoOptions }
+                        .buttonStyle(.link)
+                }
+                .frame(width: 335).padding(18)
+            }
             tool(preferences.pinned ? "pin.fill" : "pin", preferences.pinned ? "Unpin" : "Keep open",
                  active: preferences.pinned) { preferences.pinned.toggle() }
             tool("gearshape", "Settings  ⌘,", action: showSettings)
@@ -85,9 +101,15 @@ struct DropzoneView: View {
         .accessibilityLabel(label)
     }
 
+    private var issue: String? {
+        if model.batchDrop { return nil }
+        if model.videoDrop { return model.videoSettings.validation }
+        return model.settings.validation ?? model.videoSettings.validation
+    }
+
     private var footer: some View {
         HStack(spacing: 6) {
-            if let issue = model.settings.validation {
+            if let issue {
                 Text(issue).font(.system(size: 11)).foregroundStyle(.orange)
             } else if let notice = model.notice {
                 Text(notice)
@@ -98,25 +120,25 @@ struct DropzoneView: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("Dismiss message")
             } else {
-                Text(model.dropOptions.summary)
+                Text(model.videoDrop ? model.videoSettings.title : model.dropOptions.summary)
                     .foregroundStyle(.secondary)
                     .font(.system(size: 12))
             }
             Spacer(minLength: 0)
-            Button("Choose Images…", action: choose)
+            Button("Choose Files…", action: choose)
                 .keyboardShortcut("o")
-                .disabled(model.settings.validation != nil)
         }
         .frame(height: 26)
     }
 
     private var prompt: String {
-        if let issue = model.settings.validation { return issue }
+        if let issue { return issue }
         if model.hovering {
+            if model.batchDrop { return "Release to review in Batch" }
             return model.dropPreview.map { "Release to save as \($0)" } ?? "Release to start"
         }
         if model.passive { return "\(model.settings.inputs) · \(model.settings.destinationLabel)" }
-        return "Drop \(model.settings.inputs) here"
+        return "Drop images or video · \(model.videoSettings.title)"
     }
 
     private var dropTarget: some View {
@@ -130,7 +152,9 @@ struct DropzoneView: View {
                 VStack(alignment: hasResults ? .leading : .center, spacing: 3) {
                     let strong = model.strongDrop && (model.settings.action == .optimize ||
                         (model.settings.hasTarget && model.settings.target?.quality == true))
-                    Text(model.settings.title + (strong ? " · Strong" : ""))
+                    Text(model.batchDrop ? "Batch" : model.videoDrop ?
+                         model.videoSettings.title + (model.strongDrop ? " · Strong" : "") :
+                         model.settings.title + (strong ? " · Strong" : ""))
                         .font(.system(size: hasResults ? 14 : 16, weight: .semibold))
                         .minimumScaleFactor(0.8)
                     Text(verbatim: prompt)
@@ -154,7 +178,6 @@ struct DropzoneView: View {
         }
         .frame(height: model.passive ? 114 : (hasResults ? 56 : 104))
         .buttonStyle(.plain)
-        .accessibilityLabel("\(model.settings.title). Choose \(model.settings.inputs) images")
-        .disabled(model.settings.validation != nil)
+        .accessibilityLabel("\(model.settings.title). Choose images or videos")
     }
 }

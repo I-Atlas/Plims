@@ -5,7 +5,7 @@ enum PanelAction: String, CaseIterable {
 }
 
 enum CompressionChoice: String, CaseIterable {
-    case lossless = "Lossless", balanced = "Balanced", strong = "Strong", custom = "Custom"
+    case lossless = "Lossless", balanced = "Balanced", strong = "Strong", adaptive = "Adaptive", custom = "Custom"
 }
 
 enum ResizeChoice: String, CaseIterable {
@@ -16,7 +16,7 @@ enum ResizeChoice: String, CaseIterable {
 extension DesktopCodec {
     var name: String { format == .webp ? "WebP" : String(mediaType.dropFirst(6)).uppercased() }
     var choices: [CompressionChoice] {
-        (lossless ? [.lossless] : []) + (quality ? [.balanced, .strong, .custom] : [])
+        (lossless ? [.lossless] : []) + (quality ? [.balanced, .adaptive, .strong, .custom] : [])
     }
 }
 
@@ -27,6 +27,7 @@ struct ImageOptions: Equatable {
     var action = PanelAction.webReady
     var format: Format
     var compression = CompressionChoice.balanced
+    var fit: FitOptions?
     var customQuality = 80.0
     var background: Background?
     var resize = ResizeChoice.longEdge
@@ -37,6 +38,26 @@ struct ImageOptions: Equatable {
     var temporary = false
     var nameTemplate = ""
     var strongOptimize = false
+    // Only set on the resolved copy sent to the queue.
+    var batchRelativeDirectory: String?
+    // A movie uses its own settings with the same destination resolver.
+    var video: VideoOptions?
+
+    func forVideo(_ options: VideoOptions) -> Self {
+        var copy = ImageOptions(codecs: codecs)
+        copy.video = options
+        copy.directory = options.directory
+        copy.temporary = options.temporary
+        copy.nameTemplate = options.nameTemplate
+        return copy
+    }
+
+    var batchExport: BatchExport {
+        BatchExport(request: request, outputDirectory: directory?.path,
+                    nameTemplate: nameTemplate.isEmpty ? nil : nameTemplate,
+                    strong: action == .optimize && strongOptimize,
+                    relativeDirectory: batchRelativeDirectory ?? "", video: video?.request)
+    }
 
     var destinationLabel: String {
         temporary ? "Temporary exports" : directory?.lastPathComponent ?? "Beside originals"
@@ -68,7 +89,7 @@ struct ImageOptions: Equatable {
     var quality: UInt8? {
         switch compressionChoice {
         case .lossless: nil
-        case .balanced: 82
+        case .balanced, .adaptive: 82
         case .strong: 60
         case .custom: UInt8(min(100, max(1, customQuality.rounded())))
         }
@@ -94,6 +115,8 @@ struct ImageOptions: Equatable {
     }
 
     var validation: String? {
+        if let video { return video.validation }
+        if action != .webReady, let issue = fit?.validation { return issue }
         if !nameTemplate.isEmpty && outputNamePreview(source: "photo.png", outputDirectory: nil,
             nameTemplate: nameTemplate, format: .png, width: 800, height: 600) == nil {
             return "Check the filename template in Settings."
@@ -109,18 +132,24 @@ struct ImageOptions: Equatable {
         return nil
     }
 
+    var adaptive: Bool {
+        action == .optimize ? !strongOptimize && compression == .adaptive : hasTarget && compressionChoice == .adaptive
+    }
+
     var request: DesktopExport? {
-        guard action != .webReady, let geometry else { return nil }
+        guard video == nil, action != .webReady, let geometry else { return nil }
         let options = ImageExport(
             operation: action == .optimize ? .optimize : (action == .resize ? .resize : .convert),
-            target: hasTarget ? format : nil, geometry: geometry, quality: hasTarget ? quality : nil,
-            background: hasTarget && target?.alpha == false ? background : nil, metadata: .stripExif
+            target: hasTarget ? format : nil, geometry: geometry, quality: hasTarget ? quality : (adaptive ? 82 : nil),
+            background: hasTarget && target?.alpha == false ? background : nil, metadata: .stripExif,
+            fit: fit?.request, adaptive: adaptive
         )
         return DesktopExport(options: options, outputDirectory: directory?.path)
     }
 
     var title: String {
-        switch action {
+        if let video { return video.title }
+        return switch action {
         case .webReady: "Web ready"
         case .optimize: "Optimize in original format"
         case .convert: "Convert to \(target?.name ?? "image")"
@@ -134,7 +163,10 @@ struct ImageOptions: Equatable {
     }
 
     var summary: String {
-        switch action {
+        if let video { return video.summary }
+        if action != .webReady, let fit { return "Up to " + fit.label + (fit.allowResize ? " · May resize" : " · Keep dimensions") }
+        if adaptive { return "Adaptive · Analyzes each original locally" }
+        return switch action {
         case .webReady: "WebP · Up to 1920 × 1920"
         case .optimize: strongOptimize ? "Strong · Skip larger files" : "Skip larger files · Strip EXIF"
         case .convert: "Original size · Strip EXIF"
@@ -144,7 +176,8 @@ struct ImageOptions: Equatable {
 
     var rows: Int {
         guard action != .webReady else { return 1 }
-        var count = 2 // Destination and format or optimization policy
+        var count = 3 // Destination, compression, size limit
+        if let fit { count += fit.preset == .custom ? 2 : 1 }
         if hasTarget && target?.alpha == false { count += 1 }
         if hasTarget && compressionChoice == .custom { count += 1 }
         if action == .resize { count += 1 }
@@ -156,6 +189,7 @@ struct ExportControls: View {
     @Binding var settings: ImageOptions
     let chooseFolder: () -> Void
     var showDestination = true
+    var defaultTemporary = false
 
     var body: some View {
         VStack(spacing: 8) {
@@ -185,10 +219,22 @@ struct ExportControls: View {
                 }
                 if settings.action == .resize { sizeRow }
             } else if settings.action == .optimize {
-                Text(settings.strongOptimize ? "PNG lossless · JPEG and WebP quality 60" : "PNG and WebP lossless · JPEG quality 82")
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
+                HStack {
+                    Picker("Quality", selection: Binding<CompressionChoice>(
+                        get: { settings.strongOptimize ? .strong : (settings.adaptive ? .adaptive : .balanced) },
+                        set: { settings.strongOptimize = $0 == .strong; settings.compression = $0 }
+                    )) {
+                        Text("Default").tag(CompressionChoice.balanced)
+                        Text("Adaptive").tag(CompressionChoice.adaptive)
+                        Text("Strong").tag(CompressionChoice.strong)
+                    }
+                    .frame(width: 177)
+                    Spacer(minLength: 0)
+                    Text(settings.adaptive ? "Based on content" : (settings.strongOptimize ? "JPEG / WebP · 60" : "JPEG · 82"))
+                        .foregroundStyle(.secondary)
+                }.frame(height: 24)
             }
+            if settings.action != .webReady { FitControls(fit: $settings.fit) }
             if showDestination {
                 HStack {
                     Label("Save to", systemImage: "folder").foregroundStyle(.secondary)
@@ -198,13 +244,13 @@ struct ExportControls: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .help(settings.directory?.path ?? "Choose a folder for exports")
-                    if settings.directory != nil || settings.temporary {
+                    if settings.directory != nil || settings.temporary != defaultTemporary {
                         Button {
                             settings.directory = nil
-                            settings.temporary = false
+                            settings.temporary = defaultTemporary
                         } label: { Image(systemName: "arrow.uturn.backward") }
                             .buttonStyle(.plain)
-                            .accessibilityLabel("Save beside originals")
+                            .accessibilityLabel(defaultTemporary ? "Use temporary exports" : "Save beside originals")
                     }
                 }.frame(height: 24)
             }

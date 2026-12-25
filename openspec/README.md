@@ -4,7 +4,7 @@ OpenSpec is the source of truth for Plims. The [original brief](../Plims-Codex-P
 
 ## Reading order
 
-1. Read the [roadmap](roadmap.md) for product decisions, [requirement owners](roadmap.md#requirement-ownership), milestones and exit criteria. The active foundation covers [M0](roadmap.md#m0) and [M1](roadmap.md#m1). The [image implementation sequence](roadmap.md#image-implementation-sequence) and [Mac workflows](roadmap.md#m3) track the available M2 and M3 work until formal promotion.
+1. Read the [roadmap](roadmap.md) for product decisions, [requirement owners](roadmap.md#requirement-ownership), milestones and exit criteria. The active foundation covers [M0](roadmap.md#m0) and [M1](roadmap.md#m1). The [image implementation sequence](roadmap.md#image-implementation-sequence), [Mac workflows](roadmap.md#m3), [batch processing](roadmap.md#m4), [video processing](roadmap.md#m5), [advanced compression](roadmap.md#m6) and [local automation](roadmap.md#m7) track the available M2–M7 work until formal promotion.
 2. Read the relevant [capabilities](#capability-index), then the [foundation proposal](changes/validate-media-foundation/proposal.md), [design](changes/validate-media-foundation/design.md) and [native checklist](changes/validate-media-foundation/design.md#native-test-checklist).
 3. Resume the earliest eligible unchecked [task](changes/validate-media-foundation/tasks.md) on Apple Silicon. Preserve task IDs across scope changes. The gaps correspond to [M10](roadmap.md#m10) and [M11](roadmap.md#m11). Windows is a separate, deferred track and does not gate any Mac milestone.
 

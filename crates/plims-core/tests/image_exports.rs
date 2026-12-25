@@ -81,6 +81,8 @@ fn lossy_webp_applies_orientation_once_at_original_size_and_at_a_long_edge() {
         background: None,
         geometry: Geometry::Original,
         metadata: MetadataPolicy::StripExif,
+        fit: None,
+        adaptive: false,
     };
     let resize = ImageExport {
         operation: ExportOperation::Resize,
@@ -137,6 +139,8 @@ fn transparent_to_jpeg_needs_an_explicit_matte_and_preserves_a_competing_file() 
         background: None,
         geometry: Geometry::Original,
         metadata: MetadataPolicy::StripExif,
+        fit: None,
+        adaptive: false,
     };
     assert_eq!(
         run(&source, Origin::Drop, jpeg),
@@ -184,6 +188,8 @@ fn oversized_resize_bounds_leave_the_small_lossless_samples_intact() {
         background: None,
         geometry: Geometry::LongEdge { pixels: 1200 },
         metadata: MetadataPolicy::StripExif,
+        fit: None,
+        adaptive: false,
     };
     let expected = include_bytes!("../../../specs/fixtures/corners.rgba");
     for (origin, suffix) in [
@@ -237,6 +243,8 @@ fn quality_is_frozen_per_submission_to_a_shared_output_directory() {
         background: None,
         geometry: Geometry::Percent { percent: 25 },
         metadata: MetadataPolicy::StripExif,
+        fit: None,
+        adaptive: false,
     };
     let first_catalog = Catalog::image_export(options);
     let first = submit(Origin::Drop, &first_catalog);
@@ -275,6 +283,8 @@ fn png_optimization_skips_growth_but_an_explicit_conversion_keeps_it() {
         background: None,
         geometry: Geometry::Original,
         metadata: MetadataPolicy::StripExif,
+        fit: None,
+        adaptive: false,
     };
     let Outcome::SkippedLarger { increase } = run(&source, Origin::Drop, optimize) else {
         panic!("the tiny fixture should not benefit from lossless re-encoding");
@@ -309,6 +319,8 @@ fn exact_center_crop_keeps_native_samples_and_rejects_out_of_bounds_dimensions()
             height: 2,
         },
         metadata: MetadataPolicy::StripExif,
+        fit: None,
+        adaptive: false,
     };
     let (info, bytes) = published(
         run(&source, Origin::Drop, crop),
@@ -332,4 +344,166 @@ fn exact_center_crop_keeps_native_samples_and_rejects_out_of_bounds_dimensions()
         Outcome::Failed(OutputError::Media(MediaError::InvalidCrop))
     );
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+fn limited(bytes: u64, allow_resize: bool) -> ImageExport {
+    ImageExport {
+        operation: ExportOperation::Convert,
+        target: Some(Format::Webp),
+        geometry: Geometry::Original,
+        quality: Some(92),
+        background: None,
+        metadata: MetadataPolicy::StripExif,
+        fit: Some(plims_core::fit::SizeLimit {
+            bytes,
+            allow_resize,
+        }),
+        adaptive: false,
+    }
+}
+
+#[test]
+fn fit_checks_final_bytes_and_never_implicitly_reduces_resolution() {
+    let dir = tempdir().unwrap();
+    let source = fixture(dir.path(), "small.png");
+    let impossible = Outcome::Failed(OutputError::TargetUnreachable);
+    assert_eq!(run(&source, Origin::Drop, limited(1, false)), impossible);
+    let lossless = ImageExport {
+        quality: None,
+        adaptive: true,
+        ..limited(200_000, false)
+    };
+    let (info, bytes) = published(
+        run(&source, Origin::Drop, lossless),
+        &source.with_extension("plims.webp"),
+    );
+    assert!(info.bytes <= 200_000 && info.transparent);
+    let original = plims_media::decode(&source, Default::default(), || Ok(())).unwrap();
+    let result = plims_media::decode(
+        &source.with_extension("plims.webp"),
+        Default::default(),
+        || Ok(()),
+    )
+    .unwrap();
+    assert!(original.same_pixels(&result));
+    for (delta, succeeds) in [(0, true), (1, false)] {
+        let options = ImageExport {
+            quality: None,
+            adaptive: true,
+            ..limited(info.bytes - delta, false)
+        };
+        let outcome = run(&source, Origin::Drop, options);
+        if succeeds {
+            assert_eq!(
+                published(outcome, &source.with_extension("plims-1.webp")).1,
+                bytes
+            );
+        } else {
+            assert_eq!(outcome, impossible);
+        }
+    }
+    let options = ImageExport {
+        quality: None,
+        ..limited(info.bytes / 2, true)
+    };
+    let (smaller, _) = published(
+        run(&source, Origin::Drop, options),
+        &source.with_extension("plims-2.webp"),
+    );
+    assert!(smaller.bytes <= info.bytes / 2 && smaller.width < info.width && smaller.transparent);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
+    let invalid = Catalog::image_export(limited(0, true));
+    assert!(invalid.resolve(EXPORT).is_err());
+    assert_eq!(OutputError::TargetUnreachable.code(), "target_unreachable");
+}
+
+#[test]
+fn bounded_search_fits_a_detailed_image_at_the_original_resolution() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("detail.webp");
+    // Deterministic noise avoids repeating scanlines that lossless WebP
+    // could compress below the limit before the quality search starts.
+    let mut seed = 43_u32;
+    let pixels = image::RgbaImage::from_fn(512, 512, |x, _| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        image::Rgba([
+            seed as u8,
+            (seed >> 14) as u8,
+            (seed >> 24) as u8,
+            if x < 30 { 100 } else { 255 },
+        ])
+    });
+    pixels.save(&source).unwrap();
+    let mut options = limited(200_000, false);
+    options.quality = Some(100);
+    let full = ImageExport {
+        fit: None,
+        ..options
+    };
+    let (before, _) = published(
+        run(&source, Origin::Shortcut, full),
+        &source.with_extension("plims.webp"),
+    );
+    assert!(
+        before.bytes > 200_000,
+        "unconstrained size was {}",
+        before.bytes
+    );
+    // The lossless candidate cannot fit. Only Adaptive and manual lossy
+    // requests may continue to quality search at the same dimensions.
+    let lossless = ImageExport {
+        quality: None,
+        adaptive: true,
+        ..options
+    };
+    assert_eq!(
+        run(&source, Origin::Shortcut, lossless),
+        Outcome::Failed(OutputError::TargetUnreachable)
+    );
+    for (index, adaptive) in [(1, false), (2, true)] {
+        let (info, data) = published(
+            run(
+                &source,
+                Origin::Shortcut,
+                ImageExport {
+                    adaptive,
+                    ..options
+                },
+            ),
+            &source.with_extension(format!("plims-{index}.webp")),
+        );
+        assert!(info.bytes <= 200_000 && info.transparent);
+        assert_eq!((info.width, info.height), (512, 512));
+        let decoded = image::load_from_memory(&data).unwrap().to_rgba8();
+        assert!(
+            decoded
+                .pixels()
+                .zip(pixels.pixels())
+                .all(|(a, b)| a[3] == b[3])
+        );
+    }
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
+}
+
+#[test]
+fn comparison_preview_is_bounded_cancellable_and_has_no_publication_path() {
+    let dir = tempdir().unwrap();
+    let source = fixture(dir.path(), "rotated.jpg");
+    let original = fs::read(&source).unwrap();
+    let options = ImageExport {
+        target: Some(Format::Jpeg),
+        ..limited(1, false)
+    };
+    assert_eq!(
+        plims_core::fit::preview(&source, options, || true),
+        Err(MediaError::Cancelled)
+    );
+    let (sample, estimate) = plims_core::fit::preview(&source, options, || false).unwrap();
+    let image = image::load_from_memory(&sample).unwrap();
+    assert_eq!((image.width(), image.height()), (1280, 640));
+    assert!(estimate > sample.len() as u64);
+    assert_eq!(fs::read(&source).unwrap(), original);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }

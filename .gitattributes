@@ -1,4 +1,6 @@
 /specs/fixtures/*.png binary
 /specs/fixtures/*.jpg binary
 /specs/fixtures/*.rgba binary
+/specs/fixtures/video/*.mp4 binary
+/specs/fixtures/video/*.mov binary
 /scripts/*.sh text eol=lf

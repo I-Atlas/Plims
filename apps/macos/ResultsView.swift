@@ -38,7 +38,9 @@ struct ResultsView: View {
         }
         .quickLookPreview($model.previewURL)
         .sheet(item: $model.editingItem) { item in
-            ResultEditor(item: item, settings: model.options(for: item)) { options in
+            ResultEditor(item: item, settings: model.fittingResult
+                         ? model.options(for: item).fittingOptions() : model.options(for: item), fitting: model.fittingResult,
+                         pasted: model.isPasted(URL(fileURLWithPath: item.source))) { options in
                 model.rerun(item, options: options)
             }
         }
@@ -83,14 +85,22 @@ private struct ResultEditor: View {
     let item: CardItem
     typealias ViewState<Value> = SwiftUI.State<Value>
     @ViewState var settings: ImageOptions
+    let fitting: Bool
+    let pasted: Bool
     let run: (ImageOptions) -> Void
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Edit export").font(.headline)
+            Text(fitting ? "Fit to Size" : "Edit export").font(.headline)
             Text(verbatim: item.name).lineLimit(1).truncationMode(.middle).help(item.source)
-            ExportControls(settings: $settings, chooseFolder: chooseFolder)
+            if let video = settings.video {
+                VideoControls(settings: Binding(
+                    get: { settings.video ?? video }, set: { settings = settings.forVideo($0) }
+                ))
+            } else {
+                ExportControls(settings: $settings, chooseFolder: chooseFolder, defaultTemporary: pasted)
+            }
             HStack {
                 Text(settings.validation ?? "Export a new file from the original.")
                     .font(.caption)

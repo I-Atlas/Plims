@@ -5,17 +5,21 @@ import UniformTypeIdentifiers
 enum ResultAction: String {
     case copy = "Copy Result", quickLook = "Quick Look", saveAs = "Save As…", reveal = "Reveal in Finder"
     case share = "Share…", rename = "Rename…", retry = "Retry", cancel = "Cancel job", dismiss = "Dismiss"
+    case previewOriginal = "Quick Look Original"
+    case compare = "Compare…", fit = "Fit to Size…"
     case edit = "Edit Export…", reset = "Run Initial Settings"
 
     var symbol: String {
         switch self {
-        case .quickLook: ResultButton.quickLook.symbol
+        case .quickLook, .previewOriginal: ResultButton.quickLook.symbol
         case .reveal: ResultButton.reveal.symbol
         case .copy: ResultButton.copy.symbol
         case .share: ResultButton.share.symbol
         case .saveAs: ResultButton.saveAs.symbol
         case .rename: "pencil"
         case .edit: "slider.horizontal.3"
+        case .compare: "rectangle.split.2x1"
+        case .fit: "arrow.down.right.and.arrow.up.left"
         case .retry: "arrow.clockwise"
         case .reset: "arrow.counterclockwise"
         case .cancel: "stop.circle"
@@ -30,6 +34,8 @@ enum ResultAction: String {
         case .copy: "Copy Result  ⌘C"
         case .saveAs: "Save As…  ⇧⌘S"
         case .retry: "Retry from original  ⇧⌘R"
+        case .compare: "Compare with original  ⌘K"
+        case .fit: "Fit to Size  ⌘F"
         case .edit: "Change format, quality, size or crop  ⌘E"
         case .cancel: "Cancel unfinished items in this job  ⌘."
         case .dismiss: "Dismiss and keep the file  ⌫"
@@ -53,9 +59,32 @@ extension DesktopModel {
         case .dismiss: dismiss(item)
         case .retry: rerun(item, options: options(for: item))
         case .reset: rerun(item, options: initialOptions(for: item))
-        case .edit: editingItem = item
+        case .edit, .fit:
+            fittingResult = action == .fit
+            editingItem = item
+        case .compare:
+            guard let path = item.resultPath, let bytes = item.outputBytes else { return }
+            let original = URL(fileURLWithPath: item.source)
+            let options = options(for: item).comparisonOptions(for: item)
+            onCompare?()
+            comparison.show(original: original, saved: URL(fileURLWithPath: path), options: options, bytes: bytes) {
+                [weak self] changed in
+                guard let self else { return }
+                onCompareExport?()
+                // If the card was dismissed while comparing, the explicit
+                // export still runs from the captured original.
+                let current = items.first { $0.id == item.id }
+                Task {
+                    await self.submit([original], dropped: false, selection: changed, replacing: current)
+                    self.releasePastedInputs()
+                }
+            }
         case .copy: copyResult(item)
         case .reveal: reveal(item)
+        case .previewOriginal:
+            guard item.video != nil else { return }
+            let url = URL(fileURLWithPath: item.source)
+            previewURL = previewURL == url ? nil : url
         case .quickLook, .share, .rename, .saveAs:
             guard let path = item.resultPath else { return }
             let url = URL(fileURLWithPath: path)
@@ -76,7 +105,7 @@ extension DesktopModel {
     }
 
     func convert(_ item: CardItem, to codec: DesktopCodec) {
-        guard !item.pending, codec.write, codec.format != item.outputFormat,
+        guard !item.pending, !item.isVideo, codec.write, codec.format != item.outputFormat,
               items.contains(where: { $0.id == item.id }) else { return }
         selectedID = item.id
         var settings = options(for: item)

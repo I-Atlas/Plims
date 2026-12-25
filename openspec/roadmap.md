@@ -4,7 +4,7 @@ Plims is a free, [GPLv3](../LICENSE) desktop app for local image and video compr
 
 ## Delivery order
 
-[The foundation](changes/validate-media-foundation/proposal.md) is the only active change. Its [checklist](changes/validate-media-foundation/tasks.md) covers M0–M1 on Apple Silicon. The first [M2 exports](#image-implementation-sequence) and [M3 Mac workflows](#m3) can be exercised alongside Web ready. Formal promotion still follows the M1 native checks and the prerequisites below. Promote one at a time using the [OpenSpec guide](README.md#validation-and-archive). Readiness follows the prerequisites column.
+[The foundation](changes/validate-media-foundation/proposal.md) is the only active change. Its [checklist](changes/validate-media-foundation/tasks.md) covers M0–M1 on Apple Silicon. The first [M2 exports](#image-implementation-sequence), [M3 Mac workflows](#m3), [M4 batch processing](#m4), [M5 video exports](#m5), [M6 compression controls](#m6) and [M7 local automation](#m7) can be exercised alongside Web ready. Formal promotion still follows the M1 native checks and the prerequisites below. Promote one at a time using the [OpenSpec guide](README.md#validation-and-archive). Readiness follows the prerequisites column.
 
 | Stage | User outcome | Prerequisite | Change |
 | --- | --- | --- | --- |
@@ -160,16 +160,16 @@ These are targets for the Mac build. Verify reading and writing separately, incl
 
 ### M3
 
-**Desktop experience.** Keep Plims in the menu bar at rest. Route each local drop to the smallest useful interface. Introduce controls alongside working operations. Folders and large selections route to the batch window once M4 lands.
+**Desktop experience.** Keep Plims in the menu bar at rest. Route each local drop to the smallest useful interface. Introduce controls alongside working operations. Folders and large selections route to the [batch window](#m4).
 
 - [x] **D03** Implement the passive target, automatic and manual reveal, pinning, a remappable modifier-only mode, source app exclusions, a pending action preview and one-time strong compression. Exercise the reveal rules, keyboard navigation and per-display placement with the [Mac checks](../scripts/check-macos.sh).
 - [ ] **D03** Verify the same held Finder drag lands without focus loss. Test deliberate focus, release and Escape, exclusions, reduced motion and a second display with a different scale. Include light and dark appearances and a conflicting shortcut in the native run.
 - [x] **D04** Provide native settings with sidebar navigation, search, live appearance previews, persisted preferences and reset. Apply [image defaults and performance budgets](../README.md#macos-app). Keep manual actions available after a shortcut conflict. Hide unavailable feature panels until usable.
 - [ ] **D04** Verify the login item permission and denial paths on an installed build. Add language selection when translations ship and extend the sections below as their owners ship. Request permissions when the user enables a feature.
-- [x] **D05** Offer Full cards, a Compact selectable list and Silent processing. Show image thumbnails, filename, progress, format, before/after dimensions and bytes, signed change, percent and hover actions. Show valid one-click conversions in a format bar or extension menu. Re-run from source on a new selection. Keep the prior result usable on failure. Video posters follow M5.
+- [x] **D05** Offer Full cards, a Compact selectable list and Silent processing. Show image thumbnails, filename, progress, format, before/after dimensions and bytes, signed change, percent and hover actions. Show valid one-click conversions in a format bar or extension menu. Re-run from source on a new selection. Keep the prior result usable on failure. Video posters belong to M5.
 - [x] **D05** Implement [result actions](../README.md#results) for Quick Look with Space, Copy, Save As, Reveal, Share, Rename, drag-out, Retry, resize, center crop, quality changes, stop, dismiss, restore the last dismissed card, Copy All and Clear All. Provide keyboard equivalents, configurable buttons, tooltips, corner placement, cursor display tracking and separate timers for files and copied results. Keep Silent results accessible from the menu.
-- [ ] **D05** Verify external drag-out, successful versus cancelled drag dismissal, sharing, clipboard references, corner placement and both auto-hide timers in live apps. Add Compare and Fit in M6.
-- [x] **F03** Offer siblings, selected directories and app-owned temporary image exports, with collision previews and [safe name templates](../README.md#file-handling) such as `{name}-optimized.{ext}`, `{name}-{width}x{height}.{ext}` and `{year}/{month}/{name}.{ext}`. Confine expansions to the destination. Preserve active drags and clipboard references during cache cleanup. Reset edits to the untouched source. Add the separate video policy with M5. Actual in-place replacement requires [X03](#m13).
+- [ ] **D05** Verify external drag-out, successful versus cancelled drag dismissal, sharing, clipboard references, corner placement and both auto-hide timers in live apps. See [M6](#m6) for Compare and Fit.
+- [x] **F03** Offer siblings, selected directories and app-owned temporary image exports, with collision previews and [safe name templates](../README.md#file-handling) such as `{name}-optimized.{ext}`, `{name}-{width}x{height}.{ext}` and `{year}/{month}/{name}.{ext}`. Confine expansions to the destination. Preserve active drags and clipboard references during cache cleanup. Reset edits to the untouched source. M5 owns the separate video policy. Actual in-place replacement requires [X03](#m13).
 
 #### Drop and result defaults
 
@@ -210,12 +210,14 @@ These are targets for the Mac build. Verify reading and writing separately, incl
 
 ### M4
 
-**Batch processing.** Let the user open a single native window from the menu, a large selection or a folder. Start with images. Activate video settings and mixed execution when M5 lands.
+**Batch processing.** Let the user open a single native window from the menu, a large selection or a folder. Use the [Mac batch workflow](../README.md#batch-processing). Video settings and mixed execution belong to [M5](#m5).
 
-- [ ] **Q01** Add files and directories recursively with progress during discovery. Preserve relative directories on request. Handle inaccessible entries, repeated paths, name collisions, link cycles and unsupported media individually. Preview, sort, filter, select multiple rows and remove items before starting. Exclude generated outputs during discovery.
-- [ ] **Q02** Preview the effective settings and output path for each row. Resolve batch defaults, then media-type overrides, then selected-item overrides. Offer format, quality, resolution, destination and naming. Save presets per type or for the whole mix, restore recent settings and offer preset drop targets in the empty window. Freeze the effective revision for the full submission, including undispatched files.
-- [ ] **Q03** Keep a logical batch ID and stable item indices. Discover files incrementally, feed bounded engine slots as they free up and virtualize the list. An input set larger than the queue must run without manual splitting. Preserve the engine's capacity refusal for direct submissions. Never allocate one decoder, thumbnail or task per file up front.
-- [ ] **Q03** Show per-item and aggregate progress, success, skip, failure and cancellation totals, measured savings and a remaining-time estimate only when justified. Pause new dispatch, let active items settle, resume, cancel unfinished work, retry only failures or rerun selected originals with revised settings. A retry creates a new run and keeps earlier verified files.
+- [x] **Q01** Add files and directories recursively with progress during discovery. Preserve relative directories on request. Handle inaccessible entries, repeated paths, name collisions, link cycles and unsupported media individually. Preview, sort, filter, select multiple rows and remove items before starting. Exclude generated outputs during discovery.
+- [x] **Q02** Preview the effective settings and output path for each row. Resolve batch defaults, then media-type overrides, then selected-item overrides. Offer format, quality, resolution, destination and naming. Save presets per type or for the whole mix, restore recent settings and offer preset drop targets in the empty window. Freeze the effective revision for the full submission, including undispatched files.
+- [x] **Q03** Keep a logical batch ID and stable item indices. Discover files incrementally, feed bounded engine slots as they free up and virtualize the list. An input set larger than the queue must run without manual splitting. Preserve the engine's capacity refusal for direct submissions. Never allocate one decoder, thumbnail or task per file up front.
+- [x] **Q03** Show per-item and aggregate progress, success, skip, failure and cancellation totals, measured savings and a remaining-time estimate only when justified. Pause new dispatch, let active items settle, resume, cancel unfinished work, retry only failures or rerun selected originals with revised settings. A retry creates a new run and keeps earlier verified files.
+
+- [ ] **Q01–Q03** Verify a live Finder drop onto a saved preset and repeat the [batch scenarios](../specs/fixtures/README.md#macos-image-batches) on a slow volume with limited space. Keep filesystem fault simulations separate from device checks.
 
 **Exit** — Test 5, 6, 30 and 31 files, a small folder, a 100-item set with corrupt and duplicate names and a generated tree of at least 1,000 files. Test another job, pauses, cancellation during discovery, low disk space, a slow volume and preset edits mid-run. Require one outcome per accepted item, bounded resources, responsive scrolling and unchanged originals.
 
@@ -230,29 +232,33 @@ These are targets for the Mac build. Verify reading and writing separately, incl
 | AVI, MPEG | Yes | Optional on demonstrated demand |
 | Animated GIF | Yes | Video to GIF with explicit duration, dimensions and FPS |
 
-- [ ] **V01** Probe duration, rotation, variable frame rate, color, HDR, tracks and codecs. Support H.264/AVC, H.265/HEVC, AV1 and VP9 where available. Evaluate ProRes separately. Offer quality, bitrate, encoding speed, resolution, crop, trim, frame extraction, watermarks and explicit HDR-to-SDR conversion.
-- [ ] **V01** Offer 30 or 60 FPS caps, half or quarter source rate, custom rates and speed changes with a choice of frame retention or dropping. Preserve timing and audio sync where audio remains. Handle silent sources. Allow keeping compatible audio, converting to AAC or removing it explicitly. Warn before unsupported stream changes.
-- [ ] **V02** Offer Auto, Hardware and Software. Probe VideoToolbox at runtime on Apple Silicon. In Auto fall back to software when available and show the selected encoder. Explain unavailable forced choices. Stream large recordings within dedicated video budgets. Measure runtime, peak memory and UI response. Reap helpers and clean partials on failure or cancellation.
-- [ ] **V03** Enable video actions and before/after previews across drop, results, templates and batches. Apply distinct settings to images and videos in one run and leave unrelated files independent of a failed encoder.
+- [x] **V01** Provide [MP4/H.264 compatibility export](../README.md#video-settings) and separate MOV and HEVC choices on Apple Silicon. Probe display dimensions, duration, rotation, sampled variable frame rate, color, HDR, tracks and codecs. Offer quality, bitrate and a long-edge limit. Reject unsupported tracks and HDR without publishing.
+- [x] **V01** Keep source timing or cap FPS, including 30 and 60, while preserving duration. Handle silent sources, keep compatible AAC, convert to AAC or remove audio explicitly. Reopen outputs to verify frame timestamps, color, geometry and audio sync against the [video fixtures](../specs/fixtures/README.md#macos-video-and-mixed-batches).
+- [ ] **V01** Complete remaining matrix directions and support AV1 and VP9 where available. Evaluate ProRes separately. Add encoding speed, crop, trim, frame extraction, watermarks and explicit HDR-to-SDR conversion. Warn before unsupported stream changes.
+- [ ] **V01** Add half or quarter source rate, custom rates and speed changes with a choice of frame retention or dropping. Verify timing, audio sync and GIF interchange.
+- [x] **V02** Offer Auto, Hardware and Software. Probe VideoToolbox at runtime on Apple Silicon, prefer hardware in Auto, allow software fallback and show the selected encoder. Explain unavailable forced choices. Bound concurrent encodes, stream samples, reap helpers and clean partials on failure or cancellation.
+- [ ] **V02** Measure runtime, peak memory, disk use and UI response on representative large recordings. Force a hardware session failure and verify the full software retry on a live Mac.
+- [x] **V03** Route movies through the Mac chooser and drop receiver. Provide video settings, separate output templates, posters, original and saved previews, and edits from source. Apply distinct settings and overrides to images and videos in mixed batches. Isolate failed rows.
+- [ ] **V03** Verify a held Finder drag, live before/after previews, per-type preset drops and the remaining video format directions on the Mac.
 
 **Exit** — Reopen and verify a rotated phone clip, a silent recording, a variable-rate clip, an HDR source and a GIF. Check duration, color, intended tracks and synchronization. Force missing codecs and hardware fallback, interrupt a long encode, then complete a mixed image/video folder with per-type presets and overrides.
 
 ### M6
 
-**Advanced compression.** A size target is an upper bound on the final file. Give users separate controls for quality, dimensions and weight.
+**Advanced compression.** A size target is an upper bound on the final file. Give users separate controls for quality, dimensions and weight. See [Fit to Size and Compare](../README.md#fit-to-size-and-compare) and the [compression fixtures](../specs/fixtures/README.md#size-targets-comparison-and-adaptive-quality).
 
-- [ ] **S01** Offer 200 KB, 500 KB, 1 MB, 5 MB, 10 MB, 25 MB, 50 MB and custom limits. Use decimal KB/MB and binary KiB/MiB. Include container and audio overhead. Start every attempt from the source, search within quality, time and attempt limits, and reduce resolution only with permission. Check final bytes before commit. Return `target_unreachable` without publishing an oversized result.
-- [ ] **S02** Compare original and candidate at matched zoom with a draggable divider for images and time-aligned playback for video. Update a bounded preview as quality changes. Cancel stale renders, distinguish an estimate from verified bytes and keep preview generation separate from saving.
-- [ ] **S03** Add adaptive compression using local content heuristics for photos, illustrations, transparent graphics, text and UI screenshots. Explain the chosen settings. Respect a fixed format, explicit lossless request, alpha, color and size constraints. Offer manual overrides and keep aggressive compression available as a one-time choice.
+- [x] **S01** Offer 200 KB, 500 KB, 1 MB, 5 MB, 10 MB, 25 MB, 50 MB and custom limits. Use decimal KB/MB and binary KiB/MiB. Include container and audio overhead. Start every attempt from the source, search within quality, time and attempt limits, and reduce resolution only with permission. Check final bytes before commit. Return `target_unreachable` without publishing an oversized result.
+- [x] **S02** Compare original and candidate at matched zoom with a draggable divider for images and time-aligned playback for video. Update a bounded preview as quality changes. Cancel stale renders, distinguish an estimate from verified bytes and keep preview generation separate from saving.
+- [x] **S03** Add adaptive compression using local content heuristics for photos, illustrations, transparent graphics, text and UI screenshots. Explain the chosen settings. Respect a fixed format, explicit lossless request, alpha, color and size constraints. Offer manual overrides and keep aggressive compression available as a one-time choice.
 
 **Exit** — Fit a feasible clip within 10,000,000 bytes and a transparent image within 200,000 bytes. Test decimal versus binary limits and an impossible target. Compare text, color and alpha samples on representative fixtures. Confirm rapidly changing quality cannot publish a stale preview.
 
 ### M7
 
-**Clipboard and watched folders.** Allow explicit one-time use without enabling monitoring.
+**Clipboard and watched folders.** Allow explicit one-time use without enabling monitoring. See the [Mac controls](../README.md#clipboard-and-watched-folders) and [automation fixtures](../specs/fixtures/README.md#clipboard-and-watched-folders).
 
-- [ ] **T02** Watch only selected local folders, including optional screenshot and screen recording directories. Filter per media type by extension, filename, size, resolution, count and path exclusions. Wait for writes to settle, coalesce events, bound locked-file retries and skip generated, partial and temporary files. Offer pause, resume and a pending queue. An unavailable folder cannot stall other watches.
-- [ ] **T03** Support Paste, Optimize Once, opt-in clipboard optimization, copied Photos images and optional copy-back for drops and watched outputs. Configure format, compression, downscale by width, height or long edge, item limits and app exceptions. Keep no clipboard history. Ignore concealed or transient content where detectable. Compare the clipboard revision before writing and tag self-writes to avoid loops.
+- [x] **T02** Watch only selected local folders, including optional screenshot and screen recording directories. Filter per media type by extension, filename, size, resolution, count and path exclusions. Wait for writes to settle, coalesce events, bound locked-file retries and skip generated, partial and temporary files. Offer pause, resume and a pending queue. An unavailable folder cannot stall other watches.
+- [x] **T03** Support Paste, Optimize Once, opt-in clipboard optimization, copied Photos images and optional copy-back for drops and watched outputs. Configure format, compression, downscale by width, height or long edge, item limits and app exceptions. Keep no clipboard history. Ignore concealed or transient content where detectable. Compare the clipboard revision before writing and tag self-writes to avoid loops.
 
 **Exit** — Copy a newer value during processing and leave it untouched. Test denied Photos access, excluded sources, one-time operation while monitoring is off, a recording still being written, a destination inside a watched folder, pause and restart. Exactly one eligible event should create one job.
 

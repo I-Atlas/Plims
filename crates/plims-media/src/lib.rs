@@ -1,10 +1,12 @@
 //! Local still image adapters. No URL handlers, subprocesses or arbitrary options.
 
+mod content;
 mod export;
 mod jpeg;
 mod webp;
 mod webp_decode;
 mod webp_encode;
+pub use content::ImageContent;
 pub use export::{Encoding, ExportImage};
 pub use webp::WebpImage;
 
@@ -229,7 +231,8 @@ pub fn local_path(path: &Path) -> bool {
         && !name.starts_with("https:")
 }
 
-fn open_input(path: &Path) -> Result<File, MediaError> {
+/// Open a regular, local input without following a final symlink.
+pub fn open_input(path: &Path) -> Result<File, MediaError> {
     if !local_path(path) {
         return Err(MediaError::InvalidInput);
     }

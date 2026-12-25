@@ -287,6 +287,8 @@ fn previews_and_publication_agree_about_geometry_metadata_and_occupied_names() {
                 quality: None,
                 background: None,
                 metadata: MetadataPolicy::StripExif,
+                fit: None,
+                adaptive: false,
             },
             output_directory: None,
         };
@@ -360,6 +362,8 @@ fn invalid_preferences_are_rejected_and_strong_is_scoped_to_one_submission() {
         quality: None,
         background: None,
         metadata: MetadataPolicy::StripExif,
+        fit: None,
+        adaptive: false,
     };
     for strong in [true, false] {
         let request = DesktopExport {
@@ -387,6 +391,113 @@ fn invalid_preferences_are_rejected_and_strong_is_scoped_to_one_submission() {
         assert_eq!(options.quality, strong.then_some(60));
         let result = &completed(&engine, id)[0];
         assert!(matches!(result.status.as_str(), "published" | "skipped"));
+    }
+    assert_eq!(fs::read(source).unwrap(), PNG);
+    workspace.assert_clean();
+}
+
+#[test]
+fn batch_preview_and_commit_preserve_literal_directories_and_reject_link_escapes() {
+    let workspace = Workspace::new();
+    let engine = workspace.engine();
+    let source = workspace.input("photo.png", PNG);
+    let output = workspace.directory.join("out");
+    fs::create_dir(&output).unwrap();
+    let export = |folder: &str| BatchExport {
+        video: None,
+        request: None,
+        output_directory: Some(output.to_str().unwrap().into()),
+        name_template: Some("small/{name}-{width}.{ext}".into()),
+        relative_directory: folder.into(),
+        strong: false,
+    };
+    let folder = "旅行/{width}/north/summer/photos";
+    let planner = BatchPlanner::new(128);
+    let first = planner
+        .preview(source.clone(), export(folder))
+        .path
+        .unwrap();
+    let second = planner
+        .preview(source.clone(), export(folder))
+        .path
+        .unwrap();
+    assert_eq!(
+        Path::new(&first),
+        output.join(folder).join("small/photo-3.webp")
+    );
+    assert_eq!(
+        Path::new(&second),
+        output.join(folder).join("small/photo-3-1.webp")
+    );
+    assert_eq!(fs::read_dir(&output).unwrap().count(), 0);
+    fs::create_dir_all(Path::new(&first).parent().unwrap()).unwrap();
+    fs::write(&first, b"competitor").unwrap();
+    let id = engine
+        .submit_batch_item(source.clone(), export(folder))
+        .job_id
+        .unwrap();
+    assert_eq!(
+        completed(&engine, id)[0].destination.as_ref(),
+        Some(&second)
+    );
+    assert_eq!(fs::read(&first).unwrap(), b"competitor");
+    for invalid in ["/tmp", "../", "sub/../other", "x//y", "./outside", "a\\b"] {
+        let response = engine.submit_batch_item(source.clone(), export(invalid));
+        assert_eq!(response.error.as_deref(), Some("invalid_destination"));
+    }
+    symlink(&workspace.directory, output.join("escape")).unwrap();
+    assert_eq!(
+        planner
+            .preview(source.clone(), export("escape"))
+            .error
+            .as_deref(),
+        Some("invalid_destination")
+    );
+    let id = engine
+        .submit_batch_item(source.clone(), export("escape"))
+        .job_id
+        .unwrap();
+    assert_eq!(completed(&engine, id)[0].status, "failed");
+    assert!(!workspace.directory.join("small").exists());
+    assert_eq!(fs::read(source).unwrap(), PNG);
+    workspace.assert_clean();
+}
+
+#[test]
+fn automatic_exports_share_the_queue_and_exclude_custom_outputs_from_discovery() {
+    let workspace = Workspace::new();
+    let engine = workspace.engine();
+    let source = workspace.input("watch.png", PNG);
+    let id = engine
+        .submit_automatic(
+            vec![source.clone()],
+            BatchExport {
+                request: None,
+                output_directory: None,
+                name_template: Some("{name}-ready.{ext}".into()),
+                strong: false,
+                relative_directory: String::new(),
+                video: None,
+            },
+        )
+        .job_id
+        .unwrap();
+    let report = engine.session.lock().unwrap().jobs[&id].report();
+    assert_eq!(report.origin, Origin::Automatic);
+    let output = workspace.directory.join("watch-ready.webp");
+    assert_eq!(
+        completed(&engine, id)[0].destination.as_deref(),
+        output.to_str()
+    );
+    #[cfg(target_os = "macos")]
+    {
+        let mut scan =
+            plims_core::discovery::Discovery::new(vec![workspace.directory.clone()], vec![]);
+        let mut found = Vec::new();
+        while !scan.is_done() {
+            found.extend(scan.next_page(32).into_iter().map(|item| item.source));
+        }
+        assert_eq!(found, [PathBuf::from(&source)]);
     }
     assert_eq!(fs::read(source).unwrap(), PNG);
     workspace.assert_clean();

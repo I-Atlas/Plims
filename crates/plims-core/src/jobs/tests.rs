@@ -456,7 +456,10 @@ fn timeout_retry_and_temporary_limits_never_publish() {
 fn every_route_has_the_same_observed_result() {
     let dirs = Workspace::new();
     let engine = dirs.engine(Limits::default());
-    let sources = vec![dirs.image("a", PNG), dirs.image("b", CORRUPT)];
+    let sources = vec![
+        dirs.image("a", PNG).canonicalize().unwrap(),
+        dirs.image("b", CORRUPT).canonicalize().unwrap(),
+    ];
     let mut expected = None;
     for origin in [
         Origin::Drop,
@@ -935,4 +938,163 @@ fn replacing_a_destination_with_an_alias_to_the_same_stage_invalidates_publicati
     assert_eq!(fs::read_dir(&moved).unwrap().count(), 0);
     assert_eq!(fs::read(source).unwrap(), PNG);
     dirs.check_cleanup(2);
+}
+
+#[test]
+fn stalled_write_and_disk_full_are_isolated_to_the_affected_batch_item() {
+    let dirs = Workspace::new();
+    let a = dirs.image("a", PNG);
+    let b = dirs.image("b", PORTRAIT);
+    let (entered, stalled) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let resume = Mutex::new(resume);
+    let engine = dirs.observed(Limits::default(), move |index, phase| {
+        if index == 1 && phase == Phase::Processing {
+            entered.send(()).unwrap();
+            resume.lock().unwrap().recv_timeout(WAIT).unwrap();
+            crate::output::FAIL_NEXT_WRITE.set(true);
+        }
+    });
+    let job = engine
+        .submit(
+            Origin::Drop,
+            vec![a.clone(), b.clone()],
+            &catalog(),
+            COPY,
+            dirs.destination(),
+        )
+        .unwrap();
+    stalled.recv_timeout(WAIT).unwrap();
+    let other = engine
+        .submit(
+            Origin::Shortcut,
+            vec![a.clone()],
+            &catalog(),
+            COPY,
+            dirs.destination(),
+        )
+        .unwrap();
+    assert!(matches!(
+        other.wait().items[0].outcome,
+        Some(Outcome::Published { .. })
+    ));
+    assert_eq!(job.report().items[1].outcome, None);
+    release.send(()).unwrap();
+    let report = job.wait();
+    assert!(matches!(
+        report.items[0].outcome,
+        Some(Outcome::Published { .. })
+    ));
+    assert_eq!(
+        report.items[1].outcome,
+        Some(Outcome::Failed(OutputError::StorageFull))
+    );
+    dirs.check_cleanup(2);
+    assert_eq!(fs::read(a).unwrap(), PNG);
+    assert_eq!(fs::read(b).unwrap(), PORTRAIT);
+}
+
+#[test]
+fn two_video_slots_leave_other_workers_free_and_cancel_cleans_stages() {
+    use crate::video::{Acceleration, AudioMode, VideoEncoding, VideoExport};
+    let workspace = Workspace::new();
+    let (arrived, events) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let blocked = Mutex::new(blocked);
+    let engine = workspace.observed(
+        Limits {
+            workers: 3,
+            ..Limits::default()
+        },
+        move |i, phase| {
+            if phase == Phase::Processing && i > 0 {
+                arrived.send(i).unwrap();
+                blocked.lock().unwrap().recv_timeout(WAIT).unwrap();
+            }
+        },
+    );
+    let image = workspace.image("test", PNG);
+    let video = Catalog::video_export(VideoExport {
+        container: Format::Mp4,
+        codec: VideoEncoding::H264,
+        quality: 75,
+        bitrate: None,
+        long_edge: None,
+        fps: None,
+        audio: AudioMode::Keep,
+        acceleration: Acceleration::Auto,
+        optimize: false,
+        fit: None,
+    });
+    let clips = engine
+        .submit(
+            Origin::Drop,
+            vec![image.clone(); 4],
+            &video,
+            Selection::Id("video-export"),
+            workspace.destination(),
+        )
+        .unwrap();
+    // Row zero cannot be decoded as a movie. Two more rows will hold the
+    // budget until cancellation. A subsequent image must still reach commit.
+    events.recv_timeout(WAIT).unwrap();
+    events.recv_timeout(WAIT).unwrap();
+    let other = engine
+        .submit(
+            Origin::Drop,
+            vec![image],
+            &catalog(),
+            COPY,
+            workspace.destination(),
+        )
+        .unwrap();
+    assert!(matches!(
+        other.wait().items[0].outcome,
+        Some(Outcome::Published { .. })
+    ));
+    assert_eq!(clips.report().items[3].phase, Phase::Queued);
+    clips.cancel();
+    for _ in 0..2 {
+        release.send(()).unwrap();
+    }
+    let report = clips.wait();
+    assert!(matches!(report.items[0].outcome, Some(Outcome::Failed(_))));
+    assert!(
+        report.items[1..]
+            .iter()
+            .all(|i| i.outcome == Some(Outcome::Cancelled))
+    );
+    workspace.check_cleanup(1);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn automatic_export_never_publishes_a_superseded_input() {
+    for replace_at in [Phase::Inspecting, Phase::Committing] {
+        let dirs = Workspace::new();
+        let source = dirs.image("a", PNG).canonicalize().unwrap();
+        let new = dirs.image("b", PORTRAIT);
+        let path = source.clone();
+        let engine = dirs.observed(Limits::default(), move |_, phase| {
+            if phase == replace_at {
+                fs::rename(&new, &path).unwrap();
+            }
+        });
+        let report = engine
+            .submit(
+                Origin::Automatic,
+                vec![source.clone()],
+                &catalog(),
+                COPY,
+                dirs.destination(),
+            )
+            .unwrap()
+            .wait();
+        assert_eq!(
+            report.items[0].outcome,
+            Some(Outcome::Failed(OutputError::Media(MediaError::Read)))
+        );
+        assert_eq!(fs::read(source).unwrap(), PORTRAIT);
+        dirs.check_cleanup(0);
+    }
 }

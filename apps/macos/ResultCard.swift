@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import Darwin
 import ImageIO
 import SwiftUI
@@ -22,6 +23,10 @@ struct CardItem: Identifiable, Equatable, Sendable {
     var inputFormat: Format?
     var outputFormat: Format?
     var inputTransparent: Bool?
+    var compressionReason: String?
+    var imageQuality: UInt8?
+    var video: DesktopVideoResult?
+    var isVideo: Bool { video != nil || VideoOptions.matches(source) }
 
     var id: String { "\(jobID)-\(index)" }
     var pending: Bool { status == "pending" }
@@ -42,10 +47,10 @@ struct CardItem: Identifiable, Equatable, Sendable {
         if pending {
             switch phase {
             case "queued": return "Queued"
-            case "inspecting": return "Inspecting image"
+            case "inspecting": return isVideo ? "Inspecting video" : "Inspecting image"
             case "verifying": return "Verifying output"
-            case "committing": return "Saving image"
-            default: return "Processing image"
+            case "committing": return isVideo ? "Saving video" : "Saving image"
+            default: return isVideo ? "Encoding video" : "Processing image"
             }
         }
         switch status {
@@ -59,7 +64,7 @@ struct CardItem: Identifiable, Equatable, Sendable {
                 return "Ready · \((inputBytes - outputBytes).formatted()) B saved"
             }
             return "Ready · \((outputBytes - inputBytes).formatted()) B larger"
-        default: return "Failed · \(failureReason)"
+        default: return "Failed · \(Self.reason(for: error, isVideo: isVideo))"
         }
     }
 
@@ -93,22 +98,33 @@ struct CardItem: Identifiable, Equatable, Sendable {
         return before.map { "\($0) → \(after)" } ?? after
     }
 
-    private var failureReason: String {
+    static func reason(for error: String?, isVideo: Bool = false) -> String {
         switch error {
         case "invalid_input": return "Choose a local file"
+        case "target_unreachable": return "Try a higher size limit"
         case "invalid_crop": return "Crop exceeds the original dimensions"
         case "invalid_template": return "Check the filename template"
         case "read_failed": return "Can’t read this file"
-        case "unsupported_media": return "Unsupported image format"
+        case "unsupported_media": return isVideo ? "Unsupported video" : "Unsupported image format"
         case "background_required": return "Choose a background"
         case "unsupported_color": return "Unsupported color or depth"
-        case "corrupt_media": return "Damaged image data"
+        case "corrupt_media": return isVideo ? "Damaged video data" : "Damaged image data"
         case "input_limit": return "File is too large"
         case "pixel_limit": return "Too many pixels"
         case "memory_limit": return "Image exceeds memory limit"
         case "timeout": return "Conversion timed out"
-        case "encode_failed": return "Can’t encode this image"
+        case "encode_failed": return "Encoding failed"
+        case "video_unavailable": return "Video helper is missing"
+        case "video_limit": return "Video exceeds supported limits"
+        case "invalid_video_options": return "Check video settings"
+        case "unsupported_streams": return "Unsupported tracks or rotation"
+        case "hdr_unsupported": return "HDR conversion is unavailable"
+        case "incompatible_audio": return "Choose AAC conversion or remove audio"
+        case "hardware_unavailable": return "Hardware unavailable. Try Auto."
+        case "software_unavailable": return "Software unavailable. Try Auto."
+        case "encoder_unavailable": return "No compatible video encoder"
         case "invalid_destination", "write_failed": return "Can’t write to this folder"
+        case "storage_full": return "Free up space or choose another folder"
         case "temporary_limit": return "Temporary file is too large"
         case "verification_failed": return "Output could not be verified"
         case "output_conflict": return "No available filename"
@@ -122,34 +138,41 @@ struct CardItem: Identifiable, Equatable, Sendable {
 actor CardThumbnailLoader {
     static let shared = CardThumbnailLoader()
 
-    func load(_ item: CardItem) -> CGImage? {
-        guard !Task.isCancelled, let path = item.resultPath,
-              let bytes = item.outputBytes, bytes > 0, bytes <= 64 * 1024 * 1024 else { return nil }
-        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        guard fd >= 0 else { return nil }
-        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        defer { try? file.close() }
-        var info = stat()
-        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-              info.st_size == Int64(bytes),
-              let data = try? file.read(upToCount: Int(bytes) + 1), data.count == bytes,
-              !Task.isCancelled,
-              let image = CGImageSourceCreateWithData(data as CFData, nil),
-              let type = CGImageSourceGetType(image) as String?,
-              [UTType.webP, .png, .jpeg].contains(where: { $0.identifier == type }),
-              CGImageSourceGetCount(image) == 1,
-              let props = CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [CFString: Any],
-              let width = props[kCGImagePropertyPixelWidth] as? Int,
-              let height = props[kCGImagePropertyPixelHeight] as? Int,
-              (1...16_384).contains(width), (1...16_384).contains(height),
-              width * height <= 24_000_000 else { return nil }
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: 96,
-        ]
-        return CGImageSourceCreateThumbnailAtIndex(image, 0, options as CFDictionary)
+    private var readingPoster = false
+
+    func load(_ item: CardItem) async -> CGImage? {
+        if item.video != nil { return await poster(item) }
+        return image(item)
+    }
+
+    private func poster(_ item: CardItem) async -> CGImage? {
+        guard let path = item.resultPath, let bytes = item.outputBytes, bytes > 0 else { return nil }
+        // Actor isolation alone would allow an unbounded number of requests
+        // during image(at:). Serialize visible posters and cancel obsolete work.
+        while readingPoster {
+            do { try await Task.sleep(for: .milliseconds(30)) } catch { return nil }
+        }
+        guard !Task.isCancelled else { return nil }
+        readingPoster = true
+        defer { readingPoster = false }
+        let url = URL(fileURLWithPath: path)
+        guard let props = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+              props.isRegularFile == true, props.isSymbolicLink == false, props.fileSize == Int(exactly: bytes)
+        else { return nil }
+        let movie = AVURLAsset(url: url, options: [
+            AVURLAssetOverrideMIMETypeKey: item.outputFormat == .mov ? "video/quicktime" : "video/mp4",
+            AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue,
+            AVURLAssetShouldSupportAliasDataReferencesKey: false
+        ])
+        let generator = AVAssetImageGenerator(asset: movie)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 100, height: 100)
+        return try? await generator.image(at: .zero).image
+    }
+
+    private func image(_ item: CardItem) -> CGImage? {
+        guard let path = item.resultPath, let bytes = item.outputBytes else { return nil }
+        return Self.still(path, bytes: bytes, limit: 96)
     }
 }
 
@@ -236,7 +259,7 @@ struct ResultCard: View {
                 Text(verbatim: dimensions)
                     .foregroundStyle(.secondary)
                     .minimumScaleFactor(0.8)
-                    .help(dimensions)
+                    .help(item.video?.details ?? item.compressionReason ?? dimensions)
             }
             if item.resultPath != nil {
                 if let sizes = item.sizes {
@@ -277,7 +300,7 @@ struct ResultCard: View {
                     .resizable()
                     .scaledToFit()
             } else {
-                Image(systemName: "photo")
+                Image(systemName: item.isVideo ? "film" : "photo")
                     .font(.system(size: 18))
                     .foregroundStyle(.secondary)
             }
@@ -304,7 +327,10 @@ struct ResultCard: View {
     private var toolbar: some View {
         HStack(spacing: 3) {
             if item.resultPath != nil || item.status == "skipped" {
-                ForEach(codecs.filter(\.write), id: \.format) { codec in
+                if let video = item.video {
+                    Text(video.encoder ?? "Video").foregroundStyle(.secondary).font(.caption)
+                }
+                ForEach(codecs.filter { !item.isVideo && $0.write }, id: \.format) { codec in
                     let current = codec.format == item.outputFormat
                     Button { convert(codec) } label: {
                         Text(codec.name)
@@ -322,6 +348,7 @@ struct ResultCard: View {
                 }
                 Spacer(minLength: 0)
                 if item.resultPath != nil {
+                    button(.compare)
                     ForEach(quickActions, id: \.self) { button($0) }
                 } else {
                     if let sizes = item.sizes { Text(verbatim: sizes).foregroundStyle(.secondary) }
@@ -358,9 +385,14 @@ struct ResultCard: View {
         if item.pending {
             menuButton(.cancel)
         } else {
+            if let reason = item.compressionReason { Text(verbatim: reason) }
+            if let quality = item.imageQuality { Text("Final quality · \(quality)") }
             if let path = item.resultPath {
                 Text(verbatim: path)
+                menuButton(.compare)
+                if let details = item.video?.details { Text(verbatim: details) }
                 menuButton(.quickLook)
+                if item.video != nil { menuButton(.previewOriginal) }
                 menuButton(.copy)
                 menuButton(.reveal)
                 menuButton(.saveAs)
@@ -368,13 +400,14 @@ struct ResultCard: View {
                 menuButton(.share)
                 Divider()
             }
-            if item.inputFormat != nil {
+            if !item.isVideo && item.inputFormat != nil {
                 Menu("Convert Original") {
                     ForEach(codecs.filter { $0.write && $0.format != item.outputFormat }, id: \.format) { codec in
                         Button(codec.name) { convert(codec) }
                     }
                 }
             }
+            menuButton(.fit)
             menuButton(.edit)
             menuButton(.retry)
             menuButton(.reset)

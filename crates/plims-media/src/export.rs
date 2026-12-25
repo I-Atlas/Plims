@@ -160,6 +160,23 @@ impl Image {
 }
 
 impl ExportImage {
+    /// Change only the encoder parameter. Every trial sees the same oriented,
+    /// resized and composited samples, never a previously compressed result.
+    pub fn set_quality(&mut self, value: u8) -> Result<(), MediaError> {
+        if !(1..=100).contains(&value) {
+            return Err(MediaError::InvalidInput);
+        }
+        match &mut self.encoding {
+            Encoding::Jpeg { quality, .. } | Encoding::WebpLossy { quality } => *quality = value,
+            _ => return Err(MediaError::InvalidInput),
+        }
+        Ok(())
+    }
+
+    pub fn quality(&self) -> Option<u8> {
+        self.encoding.quality()
+    }
+
     pub fn height(&self) -> u32 {
         self.image.info.height
     }

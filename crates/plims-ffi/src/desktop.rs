@@ -1,16 +1,18 @@
 //! One shared queue for the lifetime of the desktop app. The panel may detach
 //! and reattach without cancelling work or owning any media buffers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::DesktopExport;
+use crate::DesktopVideoResult;
 use plims_core::catalog::{Catalog, Format, RecipeError, Selection, Trigger};
-use plims_core::images::{ExportOperation, by_type};
+use plims_core::images::ExportOperation;
 use plims_core::jobs::{Engine, Item, Job, Limits, Origin, Outcome, Phase, Progress, SubmitError};
 use plims_core::output::{self, Destination};
+use plims_core::video::VideoExport;
 
 // Keep unfinished jobs and undismissed results addressable. Refuse admission
 // at the bound rather than evicting an item that the panel is still showing.
@@ -47,6 +49,12 @@ pub struct DesktopItem {
     pub output_format: Option<Format>,
     #[uniffi(default = None)]
     pub input_transparent: Option<bool>,
+    #[uniffi(default = None)]
+    pub video: Option<DesktopVideoResult>,
+    #[uniffi(default = None)]
+    pub compression_reason: Option<String>,
+    #[uniffi(default = None)]
+    pub image_quality: Option<u8>,
 }
 
 impl DesktopItem {
@@ -91,14 +99,15 @@ impl DesktopItem {
             input_height: item.info.map(|info| info.height),
             output_width: output.map(|info| info.width),
             output_height: output.map(|info| info.height),
-            input_format: item
+            input_format: item.info.and_then(|i| crate::video::format(i.media_type)),
+            output_format: output.and_then(|i| crate::video::format(i.media_type)),
+            input_transparent: item
                 .info
-                .and_then(|info| by_type(info.media_type))
-                .map(|codec| codec.format),
-            output_format: output
-                .and_then(|info| by_type(info.media_type))
-                .map(|codec| codec.format),
-            input_transparent: item.info.map(|info| info.transparent),
+                .filter(|_| item.video.is_none())
+                .map(|i| i.transparent),
+            video: item.video.map(Into::into),
+            compression_reason: item.compression_reason.map(str::to_owned),
+            image_quality: item.image_quality,
             destination,
             error,
         }
@@ -148,6 +157,134 @@ struct Submission {
     destination: Destination,
 }
 
+#[derive(uniffi::Record)]
+pub struct BatchExport {
+    pub request: Option<DesktopExport>,
+    pub output_directory: Option<String>,
+    pub name_template: Option<String>,
+    pub strong: bool,
+    pub relative_directory: String,
+    #[uniffi(default = None)]
+    pub video: Option<VideoExport>,
+}
+
+impl BatchExport {
+    fn resolve(self) -> Result<Submission, &'static str> {
+        let mut submission = if let Some(video) = self.video {
+            if self.request.is_some() || self.strong {
+                return Err("invalid_export");
+            }
+            Submission {
+                catalog: Catalog::video_export(video),
+                selection: Selection::Id("video-export"),
+                destination: destination(self.output_directory, self.name_template.as_deref())?,
+            }
+        } else {
+            Submission::resolve(
+                false,
+                self.request,
+                self.output_directory,
+                self.name_template,
+                self.strong,
+            )?
+        };
+        submission.destination = submission
+            .destination
+            .preserving(&self.relative_directory)
+            .map_err(|error| error.code())?;
+        Ok(submission)
+    }
+}
+
+/// One preview pass can suggest distinct names for colliding sources without
+/// reserving filesystem entries. Commit still makes the exclusive claim.
+#[derive(uniffi::Object)]
+pub struct BatchPlanner {
+    planned: Mutex<HashSet<PathBuf>>,
+    limits: plims_core::DecodeLimits,
+}
+
+#[derive(uniffi::Record)]
+pub struct BatchPreview {
+    pub path: Option<String>,
+    pub error: Option<String>,
+}
+
+#[uniffi::export]
+impl BatchPlanner {
+    #[uniffi::constructor]
+    pub fn new(memory_mib: u32) -> Arc<Self> {
+        Arc::new(Self {
+            planned: Mutex::default(),
+            limits: plims_core::DecodeLimits {
+                memory: memory_mib.clamp(64, 512) as usize * 1024 * 1024,
+                ..Default::default()
+            },
+        })
+    }
+
+    pub fn preview(&self, source: String, export: BatchExport) -> BatchPreview {
+        match self.plan(Path::new(&source), export) {
+            Ok(path) => BatchPreview {
+                path: Some(path),
+                error: None,
+            },
+            Err(error) => BatchPreview {
+                path: None,
+                error: Some(error.into()),
+            },
+        }
+    }
+}
+
+impl BatchPlanner {
+    fn plan(&self, source: &Path, export: BatchExport) -> Result<String, &'static str> {
+        let needs_matte = export.request.as_ref().is_some_and(|request| {
+            // A crop may remove all transparent pixels. In that case the
+            // worker checks the actual cropped samples before encoding.
+            request.options.target == Some(Format::Jpeg)
+                && request.options.background.is_none()
+                && !matches!(
+                    request.options.geometry,
+                    plims_core::images::Geometry::Crop { .. }
+                )
+        });
+        let video = export.video;
+        let submission = export.resolve()?;
+        let plan = submission
+            .catalog
+            .resolve(submission.selection)
+            .map_err(|_| "invalid_export")?;
+        let (format, width, height) = if let Some(options) = video {
+            let probe = plims_core::video::preview(source, options).map_err(|e| e.code())?;
+            (options.container, probe.width, probe.height)
+        } else {
+            let info =
+                plims_core::inspect_with_limits(source, self.limits).map_err(|e| e.code())?;
+            if needs_matte && info.transparent {
+                return Err("background_required");
+            }
+            plan.image_output(info).ok_or_else(|| {
+                if crate::video::format(info.media_type)
+                    .is_some_and(|format| plan.inputs.contains(&format))
+                {
+                    "invalid_crop"
+                } else {
+                    "unsupported_media"
+                }
+            })?
+        };
+        let mut planned = self.planned.lock().unwrap();
+        let path = submission
+            .destination
+            .preview_avoiding(source, format, width, height, &planned)
+            .map_err(|e| e.code())?;
+        let name = path.to_str().ok_or("invalid_destination")?.to_owned();
+        planned.insert(path);
+        Ok(name)
+    }
+}
+
 impl Submission {
     fn resolve(
         dropped: bool,
@@ -159,6 +296,7 @@ impl Submission {
         let (catalog, selection, directory) = if let Some(mut request) = request {
             if strong && request.options.operation == ExportOperation::Optimize {
                 request.options.quality = Some(60);
+                request.options.adaptive = false;
             }
             (
                 Catalog::image_export(request.options),
@@ -224,22 +362,25 @@ pub fn desktop_output_preview(
         .ok()
 }
 
+fn manual_origin(dropped: bool) -> Origin {
+    if dropped {
+        Origin::Drop
+    } else {
+        Origin::Shortcut
+    }
+}
+
 impl Session {
     fn submit(
         &mut self,
         paths: Vec<String>,
-        dropped: bool,
+        origin: Origin,
         submission: Submission,
     ) -> Result<u64, &'static str> {
         let engine = self.engine.as_ref().map_err(|code| *code)?;
         if self.jobs.len() >= MAX_RETAINED_JOBS {
             return Err("capacity");
         }
-        let origin = if dropped {
-            Origin::Drop
-        } else {
-            Origin::Shortcut
-        };
         let job = engine
             .submit(
                 origin,
@@ -311,23 +452,33 @@ impl DesktopEngine {
         name_template: Option<String>,
         strong: bool,
     ) -> DesktopSubmission {
-        let result = Submission::resolve(dropped, request, output_directory, name_template, strong)
-            .and_then(|submission| {
-                self.session
-                    .lock()
-                    .unwrap()
-                    .submit(paths, dropped, submission)
-            });
-        match result {
-            Ok(id) => DesktopSubmission {
-                job_id: Some(id),
-                error: None,
-            },
-            Err(code) => DesktopSubmission {
-                job_id: None,
-                error: Some(code.to_owned()),
-            },
-        }
+        let submission =
+            Submission::resolve(dropped, request, output_directory, name_template, strong);
+        self.admit(paths, manual_origin(dropped), submission)
+    }
+
+    pub fn submit_video(
+        &self,
+        paths: Vec<String>,
+        dropped: bool,
+        export: BatchExport,
+    ) -> DesktopSubmission {
+        let submission = if export.video.is_some() {
+            export.resolve()
+        } else {
+            Err("invalid_export")
+        };
+        self.admit(paths, manual_origin(dropped), submission)
+    }
+
+    pub fn submit_batch_item(&self, source: String, export: BatchExport) -> DesktopSubmission {
+        self.admit(vec![source], Origin::Shortcut, export.resolve())
+    }
+
+    /// Clipboard changes and settled folder entries use the same validated
+    /// export and queue as user actions, with their own origin for publication.
+    pub fn submit_automatic(&self, paths: Vec<String>, export: BatchExport) -> DesktopSubmission {
+        self.admit(paths, Origin::Automatic, export.resolve())
     }
 
     /// Take an ordered snapshot without waiting for media processing.
@@ -363,6 +514,26 @@ impl DesktopEngine {
     /// The caller can still obtain the final outcomes after a commit race.
     pub fn shutdown(&self) {
         self.session.lock().unwrap().engine = Err("shutdown");
+    }
+}
+
+impl DesktopEngine {
+    fn admit(
+        &self,
+        paths: Vec<String>,
+        origin: Origin,
+        submission: Result<Submission, &'static str>,
+    ) -> DesktopSubmission {
+        match submission.and_then(|s| self.session.lock().unwrap().submit(paths, origin, s)) {
+            Ok(id) => DesktopSubmission {
+                job_id: Some(id),
+                error: None,
+            },
+            Err(code) => DesktopSubmission {
+                job_id: None,
+                error: Some(code.to_owned()),
+            },
+        }
     }
 }
 

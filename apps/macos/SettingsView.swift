@@ -2,16 +2,22 @@ import ServiceManagement
 import SwiftUI
 
 enum SettingsSection: String, CaseIterable {
-    case general = "General", files = "File Handling", images = "Images", drop = "Drop Zone"
-    case results = "Floating Results", performance = "Performance", shortcuts = "Keyboard Shortcuts", about = "About"
+    case general = "General", files = "File Handling", images = "Images", video = "Video"
+    case clipboard = "Clipboard", automation = "Automation", drop = "Drop Zone"
+    case results = "Floating Results", batch = "Batch", performance = "Performance"
+    case shortcuts = "Keyboard Shortcuts", about = "About"
 
     var icon: String {
         switch self {
         case .general: "gearshape"
         case .files: "folder"
         case .images: "photo"
+        case .video: "film"
+        case .clipboard: "clipboard"
+        case .automation: "folder.badge.gearshape"
         case .drop: "arrow.down.to.line"
         case .results: "rectangle.stack"
+        case .batch: "square.stack"
         case .performance: "gauge.with.dots.needle.67percent"
         case .shortcuts: "keyboard"
         case .about: "info.circle"
@@ -22,9 +28,13 @@ enum SettingsSection: String, CaseIterable {
         switch self {
         case .general: "appearance light dark system startup login launch menu bar language english"
         case .files: "save destination folder export output name filename template collision originals temporary"
-        case .images: "jpeg jpg png webp convert format resize crop quality compression optimize web ready exif metadata color transparency animation"
+        case .images: "adaptive fit to size limit kb mb jpeg jpg png webp convert format resize crop quality compression optimize web ready exif metadata color transparency animation"
+        case .video: "fit to size limit kb mb movie mp4 mov m4v h.264 hevc audio aac quality bitrate size fps frame rate hardware software encoder acceleration destination"
+        case .clipboard: "paste optimize once automatic monitoring copied photos image compression quality format downscale resize width height long edge item limit exclude app exceptions"
+        case .automation: "watch folders pause resume pending queue screenshots screen recordings filters image video name filename extensions size resolution count path exclusions copy back"
         case .drop: "reveal automatic manual modifier command option strong exclude exception app pin clipboard copy"
         case .results: "full compact silent threshold copy buttons preview timer hide clipboard drag dismiss placement cursor display corner"
+        case .batch: "large drop selection threshold window files folders subfolders queue limits defaults presets saved recent settings"
         case .performance: "workers memory budget limit parallel cache cleanup temporary"
         case .shortcuts: "reveal global hotkey key combination conflict remap disable"
         case .about: "version license gpl repository source github notices"
@@ -48,6 +58,7 @@ struct SettingsView: View {
     @ViewState private var confirmCleanup = false
     @ViewState private var cleaning = false
     @ViewState private var cleanupMessage: String?
+    @ViewState private var removingPreset: BatchPreset?
     @FocusState private var searching: Bool
 
     private var matches: [SettingsSection] { SettingsSection.allCases.filter { $0.matches(query) } }
@@ -69,8 +80,22 @@ struct SettingsView: View {
                         case .general: general
                         case .files: files
                         case .images: images
+                        case .video:
+                            Section {
+                                VideoControls(settings: $preferences.videoOptions).padding(.vertical, 6)
+                            } header: {
+                                Text("Video export")
+                            } footer: {
+                                Text("Use MP4 and H.264 for compatibility. HDR, extra tracks and unsupported audio need a separate workflow. Plims leaves these files unchanged.")
+                            }
+                        case .clipboard:
+                            ClipboardSettings(options: $preferences.clipboardOptions,
+                                              paused: preferences.watchOptions.paused, controller: controller)
+                        case .automation:
+                            AutomationSettings(options: $preferences.watchOptions, controller: controller)
                         case .drop: drop
                         case .results: results
+                        case .batch: batch
                         case .performance: performance
                         case .shortcuts: shortcuts
                         case .about: about
@@ -97,7 +122,7 @@ struct SettingsView: View {
                 cleanupMessage = nil
             }
         } message: {
-            Text("Restore all defaults, including the shortcut and launch at login. Your files will stay in place.")
+            Text("Restore all defaults, stop monitoring the clipboard and folders, and remove saved batch presets. Your files will stay in place.")
         }
     }
 
@@ -272,18 +297,9 @@ struct SettingsView: View {
             Text("Hold the chosen key while dropping to use stronger compression for JPEG and WebP. Web ready stays lossless.")
         }
         Section("Exclude from automatic reveal") {
-            ForEach(preferences.excludedBundleIDs.sorted(), id: \.self) { id in
-                HStack {
-                    let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)
-                    Text(app?.deletingPathExtension().lastPathComponent ?? id).help(id)
-                    Spacer()
-                    Button { preferences.excludedBundleIDs.remove(id) } label: { Image(systemName: "minus.circle") }
-                        .buttonStyle(.borderless)
-                        .accessibilityLabel("Remove \(id)")
-                }
+            ExcludedApps(ids: $preferences.excludedBundleIDs, error: controller.exclusionError) {
+                controller.chooseExcludedApps(forClipboard: false)
             }
-            Button("Add Apps…", action: controller.chooseExcludedApps)
-            if let error = controller.exclusionError { Text(error).foregroundStyle(.secondary) }
         }
     }
 
@@ -333,6 +349,53 @@ struct SettingsView: View {
         }
     }
 
+    @ViewBuilder private var batch: some View {
+        Section {
+            Stepper("Open Batch at \(preferences.batchThreshold) files",
+                    value: $preferences.batchThreshold, in: Preferences.batchThresholdRange)
+            Toggle("Keep subfolders in the output folder", isOn: $preferences.preserveFolders)
+        } header: {
+            Text("New batches")
+        } footer: {
+            Text("Folders and mixed selections open in Batch with separate image and video settings.")
+        }
+        Section {
+            Stepper("Files in progress or queued per batch: \(preferences.batchLimit)",
+                    value: $preferences.batchLimit, in: Preferences.batchLimitRange)
+        } header: {
+            Text("Queue")
+        } footer: {
+            Text("Applies to the next run. Performance settings determine how many files can run at once.")
+        }
+        Section("Saved presets") {
+            if preferences.batchPresets.isEmpty {
+                Text("Choose Save Preset in the Batch window to reuse your settings.").foregroundStyle(.secondary)
+            }
+            ForEach(preferences.batchPresets) { preset in
+                HStack {
+                    Label(preset.name, systemImage: preset.scope.symbol)
+                        .lineLimit(1).truncationMode(.middle).help(preset.name)
+                    Spacer()
+                    Text(preset.scope.rawValue).foregroundStyle(.secondary)
+                    Button { removingPreset = preset } label: { Image(systemName: "minus.circle") }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Remove \(preset.name)")
+                }
+            }
+            if preferences.recentBatch != nil {
+                Button("Forget Last Batch Settings") { preferences.recentBatch = nil }
+            }
+        }
+        .alert("Remove this preset?", isPresented: Binding(
+            get: { removingPreset != nil }, set: { if !$0 { removingPreset = nil } }
+        ), presenting: removingPreset) { preset in
+            Button("Cancel", role: .cancel) {}
+            Button("Remove", role: .destructive) { preferences.batchPresets.removeAll { $0.id == preset.id } }
+        } message: { preset in
+            Text("“\(preset.name)” will no longer appear in Batch. Existing files will stay in place.")
+        }
+    }
+
     @ViewBuilder private var performance: some View {
         Section {
             Stepper("Workers: \(preferences.workers)", value: $preferences.workers, in: 1...4)
@@ -379,7 +442,8 @@ struct SettingsView: View {
             }
         }
         Section("In the drop zone") {
-            LabeledContent("Choose images", value: "⌘O")
+            LabeledContent("Choose files", value: "⌘O")
+            LabeledContent("Paste", value: "⌘V")
             LabeledContent("Quick Look", value: "Space")
             LabeledContent("Copy result", value: "⌘C")
             LabeledContent("Hide Plims", value: "⌘W")
@@ -390,7 +454,7 @@ struct SettingsView: View {
         Section("Plims") {
             LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Development")
             LabeledContent("Platform", value: "macOS · Apple Silicon")
-            Text("Plims processes images locally on your Mac.").foregroundStyle(.secondary)
+            Text("Plims processes images and videos locally on your Mac.").foregroundStyle(.secondary)
             Link("GitHub repository", destination: URL(string: "https://github.com/I-Atlas/Plims")!)
         }
         Section("Licenses and notices") {
